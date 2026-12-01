@@ -412,3 +412,51 @@ class ItemOverviewView(APIView):
             raise NotFound("Product not found.")
         warehouses = _warehouse_ids(request, company, "inventory.stock.view")
         return Response(item_overview(company, product, warehouses))
+
+
+class StockEntryView(APIView):
+    """GET  /inventory/stock-entry/?products=1,2,3: every country and store the user may stock,
+    with what each product has now and its average cost.
+    POST /inventory/stock-entry/ {date, reason, note, entries: [{warehouse, product, quantity,
+    unit_cost}]}: one posted stock adjustment per store."""
+
+    def _check(self, request):
+        from .stock_entry import CREATE
+
+        if not request.user.is_superuser and not request.user.has_erp_permission(CREATE):
+            raise PermissionDenied()
+
+    def get(self, request):
+        from .stock_entry import grid
+
+        self._check(request)
+        raw = request.query_params.get("products") or ""
+        ids = [int(part) for part in raw.split(",") if part.strip().isdigit()][:30]
+        return Response(grid(request.user, ids))
+
+    @extend_schema(request=serializers.StockEntrySerializer)
+    def post(self, request):
+        from .stock_entry import add_stock
+
+        self._check(request)
+        data = serializers.StockEntrySerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        values = data.validated_data
+        try:
+            posted = add_stock(
+                request.user,
+                values["date"],
+                values["reason"],
+                values.get("note", ""),
+                values["entries"],
+            )
+        except StockError as exc:
+            _raise(exc)
+        return Response(
+            {
+                "adjustments": [
+                    {"id": row.pk, "number": row.number, "warehouse": row.warehouse.name}
+                    for row in posted
+                ]
+            }
+        )

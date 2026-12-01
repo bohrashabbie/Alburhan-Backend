@@ -86,7 +86,12 @@ class QuotationViewSet(BranchDocumentViewSet):
     queryset = Quotation.objects.select_related(
         "customer", "branch", "salesperson", "invoice", "project", "frozen_warehouse"
     ).prefetch_related(
-        Prefetch("lines", queryset=QuotationLine.objects.select_related("product", "product__uom"))
+        Prefetch(
+            "lines",
+            queryset=QuotationLine.objects.select_related(
+                "product", "product__uom", "product__category"
+            ),
+        )
     )
     serializer_class = serializers.QuotationSerializer
     permission_resource = "sales.quotation"
@@ -202,7 +207,12 @@ class InvoiceViewSet(BranchDocumentViewSet):
     queryset = Invoice.objects.select_related(
         "customer", "branch", "salesperson", "journal_entry", "warehouse", "project"
     ).prefetch_related(
-        Prefetch("lines", queryset=InvoiceLine.objects.select_related("product", "product__uom"))
+        Prefetch(
+            "lines",
+            queryset=InvoiceLine.objects.select_related(
+                "product", "product__uom", "product__category"
+            ),
+        )
     )
     serializer_class = serializers.InvoiceSerializer
     permission_resource = "sales.invoice"
@@ -242,12 +252,20 @@ class DeliveryFilter(django_filters.FilterSet):
 
 class DeliveryViewSet(CompanyScopedModelViewSet):
     queryset = DeliveryNote.objects.select_related(
-        "invoice", "invoice__customer", "warehouse", "journal_entry"
+        "invoice",
+        "invoice__customer",
+        "invoice__project",
+        "warehouse",
+        "journal_entry",
+        "created_by",
     ).prefetch_related(
         Prefetch(
             "lines",
             queryset=DeliveryLine.objects.select_related(
-                "invoice_line", "invoice_line__product", "invoice_line__product__uom"
+                "invoice_line",
+                "invoice_line__product",
+                "invoice_line__product__uom",
+                "invoice_line__product__category",
             ),
         )
     )
@@ -331,7 +349,7 @@ class CreditNoteViewSet(BranchDocumentViewSet):
         Prefetch(
             "lines",
             queryset=CreditNoteLine.objects.select_related(
-                "product", "product__uom", "invoice_line"
+                "product", "product__uom", "product__category", "invoice_line"
             ),
         )
     )

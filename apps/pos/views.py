@@ -159,6 +159,7 @@ class SaleViewSet(
         "created_by",
     ).prefetch_related(
         "invoice__lines__product__uom",
+        "invoice__lines__product__category",
         Prefetch("payments", queryset=SalePayment.objects.select_related("receipt")),
     )
     serializer_class = serializers.SaleSerializer

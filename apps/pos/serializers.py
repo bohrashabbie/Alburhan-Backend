@@ -225,6 +225,7 @@ class SaleLineSerializer(serializers.Serializer):
     name = serializers.CharField(source="product.name")
     name_ar = serializers.CharField(source="product.name_ar")
     uom = serializers.CharField(source="product.uom.code")
+    category_name = serializers.CharField(source="product.category.name", default=None)
     quantity = serializers.DecimalField(max_digits=18, decimal_places=4)
     unit_price = serializers.DecimalField(max_digits=18, decimal_places=3)
     discount_percent = serializers.DecimalField(max_digits=5, decimal_places=2)
@@ -240,6 +241,8 @@ class SaleSerializer(serializers.ModelSerializer):
     customer_name = serializers.CharField(source="customer.name", read_only=True)
     customer_mobile = serializers.CharField(source="customer.mobile", read_only=True)
     branch_name = serializers.CharField(source="branch.name", read_only=True)
+    branch_address = serializers.CharField(source="branch.address", read_only=True)
+    branch_phone = serializers.CharField(source="branch.phone", read_only=True)
     shift_number = serializers.CharField(source="shift.number", read_only=True)
     # Void is only possible while the shift is open; the back office hides it otherwise.
     shift_status = serializers.CharField(source="shift.status", read_only=True)
@@ -265,6 +268,8 @@ class SaleSerializer(serializers.ModelSerializer):
             "register_name",
             "branch",
             "branch_name",
+            "branch_address",
+            "branch_phone",
             "number",
             "date",
             "customer",

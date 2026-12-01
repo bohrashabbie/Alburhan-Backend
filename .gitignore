@@ -229,3 +229,6 @@ sent_emails/
 # Server-only deployment secrets
 deploy/.env
 deploy/api.env
+
+# Client spreadsheets dropped in for one-off imports (large; not source)
+*.xlsx

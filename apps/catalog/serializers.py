@@ -164,6 +164,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "is_featured",
             "datasheet_url",
             "weight_kg",
+            "standard_cost",
             "income_account",
             "expense_account",
             "image_url",

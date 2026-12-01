@@ -184,6 +184,17 @@ class Product(AuditedModel):
         max_digits=8, decimal_places=3, null=True, blank=True, validators=[MinValueValidator(0)]
     )
 
+    standard_cost = models.DecimalField(
+        max_digits=18,
+        decimal_places=3,
+        default=0,
+        db_default=0,
+        validators=[MinValueValidator(0)],
+        help_text=_(
+            "Usual purchase cost in Kuwaiti dinars, from the product list. The cost offered when "
+            "stock is added in Kuwait; the books use the average cost of what was received."
+        ),
+    )
     image = models.ImageField(upload_to=upload_path("products"), blank=True)
     income_account = models.ForeignKey(
         "accounting.Account",

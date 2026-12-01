@@ -47,6 +47,9 @@ class LineSerializerBase(serializers.ModelSerializer):
     product_name = serializers.CharField(source="product.name", read_only=True)
     uom = serializers.CharField(source="product.uom.code", read_only=True)
     product_type = serializers.CharField(source="product.product_type", read_only=True)
+    category_name = serializers.CharField(
+        source="product.category.name", read_only=True, default=None
+    )
     # Shown on printed quotations next to each line.
     product_image = serializers.SerializerMethodField()
 
@@ -60,6 +63,7 @@ class LineSerializerBase(serializers.ModelSerializer):
         "product_name",
         "uom",
         "product_type",
+        "category_name",
         "product_image",
         "description",
         "quantity",
@@ -106,9 +110,18 @@ class SalesDocumentSerializer(serializers.ModelSerializer):
     rules, discount ceiling, exchange rate, and computed totals."""
 
     customer_name = serializers.CharField(source="customer.name", read_only=True)
+    customer_phone = serializers.SerializerMethodField()
     branch_name = serializers.CharField(source="branch.name", read_only=True)
+    # Printed at the foot of receipts.
+    branch_address = serializers.CharField(source="branch.address", read_only=True)
+    branch_phone = serializers.CharField(source="branch.phone", read_only=True)
     project_name = serializers.CharField(source="project.name", read_only=True, default=None)
     salesperson_name = serializers.SerializerMethodField()
+
+    def get_customer_phone(self, doc) -> str:
+        customer = doc.customer
+        return customer.mobile or customer.phone or ""
+
     line_model = None
     line_parent = ""
 
@@ -231,8 +244,11 @@ HEADER_FIELDS = [
     "date",
     "branch",
     "branch_name",
+    "branch_address",
+    "branch_phone",
     "customer",
     "customer_name",
+    "customer_phone",
     "salesperson",
     "salesperson_name",
     "currency",
@@ -379,6 +395,9 @@ class DeliveryLineSerializer(serializers.ModelSerializer):
     sku = serializers.CharField(source="invoice_line.product.sku", read_only=True)
     product_name = serializers.CharField(source="invoice_line.product.name", read_only=True)
     uom = serializers.CharField(source="invoice_line.product.uom.code", read_only=True)
+    category_name = serializers.CharField(
+        source="invoice_line.product.category.name", read_only=True, default=None
+    )
     ordered_quantity = serializers.DecimalField(
         source="invoice_line.quantity", max_digits=18, decimal_places=4, read_only=True
     )
@@ -394,6 +413,7 @@ class DeliveryLineSerializer(serializers.ModelSerializer):
             "sku",
             "product_name",
             "uom",
+            "category_name",
             "ordered_quantity",
             "delivered_before",
             "quantity",
@@ -410,6 +430,22 @@ class DeliveryNoteSerializer(serializers.ModelSerializer):
         source="journal_entry.number", read_only=True, default=None
     )
 
+    # For the printed delivery note.
+    invoice_date = serializers.DateField(source="invoice.date", read_only=True)
+    customer_phone = serializers.SerializerMethodField()
+    project_name = serializers.CharField(
+        source="invoice.project.name", read_only=True, default=None
+    )
+    prepared_by_name = serializers.SerializerMethodField()
+
+    def get_customer_phone(self, note) -> str:
+        customer = note.invoice.customer
+        return customer.mobile or customer.phone or ""
+
+    def get_prepared_by_name(self, note) -> str | None:
+        user = note.created_by
+        return (user.get_full_name() or user.username) if user else None
+
     class Meta:
         model = DeliveryNote
         fields = [
@@ -419,7 +455,11 @@ class DeliveryNoteSerializer(serializers.ModelSerializer):
             "date",
             "invoice",
             "invoice_number",
+            "invoice_date",
             "customer_name",
+            "customer_phone",
+            "project_name",
+            "prepared_by_name",
             "warehouse",
             "warehouse_name",
             "delivered_to",

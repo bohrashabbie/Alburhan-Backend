@@ -416,3 +416,19 @@ class MoveSerializer(LineProductMixin, serializers.ModelSerializer):
             "created_at",
             "created_by",
         ]
+
+
+class StockEntryLineSerializer(serializers.Serializer):
+    warehouse = serializers.IntegerField()
+    product = serializers.IntegerField()
+    quantity = serializers.DecimalField(max_digits=18, decimal_places=4)
+    unit_cost = serializers.DecimalField(
+        max_digits=18, decimal_places=6, required=False, allow_null=True, default=None
+    )
+
+
+class StockEntrySerializer(serializers.Serializer):
+    date = serializers.DateField()
+    reason = serializers.ChoiceField(choices=["opening", "correction"])
+    note = serializers.CharField(allow_blank=True, required=False, default="")
+    entries = StockEntryLineSerializer(many=True, allow_empty=False)
