@@ -118,6 +118,14 @@ def test_replace_removes_the_old_catalogue_and_keeps_the_books_balanced(
         ],
     )  # fmt: skip
     ReorderRule.objects.create(company=kuwait, warehouse=warehouses["kw_main"], product=used)
+    from apps.inventory.models import StockCount, StockCountLine
+
+    draft = StockCount.objects.create(
+        company=kuwait, warehouse=warehouses["kw_sr1"], date="2026-03-02"
+    )
+    StockCountLine.objects.create(
+        count=draft, product=gone, expected_quantity=0, counted_quantity=0
+    )
     path = tmp_path / "list.xlsx"
     workbook(path)
 
@@ -143,4 +151,5 @@ def test_replace_removes_the_old_catalogue_and_keeps_the_books_balanced(
         ("3300", Decimal("30.000")),
     }
     assert ProductCategory.objects.filter(code="old").exists()  # still holds OLD-2
+    assert not StockCount.objects.filter(pk=draft.pk).exists()  # draft count of removed products
     assert Product.objects.filter(is_active=True).count() == 7

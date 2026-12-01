@@ -32,6 +32,7 @@ from django.core.files.base import ContentFile
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.db.models import Sum
+from django.utils import timezone
 from django.utils.text import slugify
 
 from apps.catalog.models import (
@@ -86,6 +87,7 @@ STOCK_SIDE = {
     "inventory.stockadjustmentline",
     "inventory.productcost",
     "catalog.pricelistitem",
+    "inventory.stockcountline",  # posted counts still keep their products; see replace()
 }
 
 
@@ -304,6 +306,13 @@ class Command(BaseCommand):
                             field.name, flat=True
                         )
                     )
+        from apps.inventory.models import DocumentStatus, StockCount, StockCountLine
+
+        used |= set(
+            StockCountLine.objects.exclude(count__status=DocumentStatus.DRAFT).values_list(
+                "product_id", flat=True
+            )
+        )
         # Stock moved by anything other than an adjustment (a sale, a transfer…) also keeps it.
         used |= set(
             StockMove.objects.exclude(source_type="inventory.stockadjustment").values_list(
@@ -355,6 +364,13 @@ class Command(BaseCommand):
             )
             adjustment.save(update_fields=["journal_entry"])
             self.report["opening-stock journals re-posted for kept products"] += 1
+        # Draft stock counts of the removed products: nothing was posted, so the lines go.
+        self.report["draft stock-count lines removed"] = StockCountLine.objects.filter(
+            count__status=DocumentStatus.DRAFT, product_id__in=doomed
+        ).delete()[0]
+        self.report["empty draft stock counts removed"] = StockCount.objects.filter(
+            status=DocumentStatus.DRAFT, lines__isnull=True
+        ).delete()[0]
         left = StockMove.objects.filter(product_id__in=doomed).count()
         if left:
             raise CommandError(f"{left} stock movements still point at products to remove.")
@@ -409,7 +425,11 @@ class Command(BaseCommand):
                 self.renamed.append(f"{sheet} row {row_number}: {code} -> {sku}")
             planned.append((sheet_index, sheet, row_number, values, code, sku))
 
-        with transaction.atomic():
+        from auditlog.context import disable_auditlog
+
+        # Bulk work: one audit entry per deleted row would take hours over a remote database.
+        # The backup and this command's report are the record of what changed.
+        with disable_auditlog(), transaction.atomic():
             if options["replace"]:
                 self.replace({sku for *_, sku in planned})
             retail, _ = PriceList.objects.get_or_create(
@@ -436,11 +456,15 @@ class Command(BaseCommand):
                 .exclude(barcode="")
                 .values_list("barcode", flat=True)
             )
-            uploads = []
+            # One query for what exists, then bulk writes: the database may be far away.
+            existing = {product.sku.upper(): product for product in Product.objects.all()}
+            to_create, to_update, priced, pictures = [], [], [], []
+            now = timezone.now()
+            field_names = []
             for sheet_index, _sheet, row_number, values, code, sku in planned:
                 spec = self.specs(values)
                 unit_code = UNITS.get(clean(values.get("unit")).upper(), "PCS")
-                product = Product.objects.filter(sku__iexact=sku).first()
+                product = existing.get(sku.upper())
                 code_barcode = barcode(values.get("code"))
                 if product is not None and product.barcode:
                     used_barcodes.discard(product.barcode)
@@ -463,32 +487,61 @@ class Command(BaseCommand):
                     "is_active": True,
                     **spec,
                 }
+                field_names = list(fields)
                 if product is None:
-                    product = Product.objects.create(
-                        sku=sku, product_type=Product.ProductType.STOCK, **fields
-                    )
-                    self.report["products created"] += 1
+                    product = Product(sku=sku, product_type=Product.ProductType.STOCK, **fields)
+                    to_create.append(product)
                 else:
                     for name, value in fields.items():
                         setattr(product, name, value)
-                    product.save()
-                    self.report["products updated"] += 1
-                for price_list, column in ((retail, "market price"), (minimum, "min price")):
-                    price = money(values.get(column))
-                    if price is None:
-                        continue
-                    PriceListItem.objects.update_or_create(
-                        price_list=price_list,
-                        product=product,
-                        min_quantity=1,
-                        defaults={"unit_price": price},
-                    )
-                    self.report[f"prices set: {price_list.code}"] += 1
+                    product.updated_at = now
+                    to_update.append(product)
+                priced.append((product, values))
                 if money(values.get("market price")) is None:
                     self.no_price.append(sku)
                 picture = photos.get((sheet_index, row_number))
                 if picture and not product.image:
-                    uploads.append((product, picture))
+                    pictures.append((product, picture))
+            self.stdout.write(
+                f"Saving {len(to_create)} new and {len(to_update)} changed products..."
+            )
+            # Barcodes can move between products on an update: clear them first so none clash.
+            if to_update:
+                Product.objects.filter(pk__in=[p.pk for p in to_update]).update(barcode=None)
+            Product.objects.bulk_create(to_create, batch_size=500)
+            if to_update:
+                Product.objects.bulk_update(to_update, [*field_names, "updated_at"], batch_size=500)
+            self.report["products created"] = len(to_create)
+            self.report["products updated"] = len(to_update)
+
+            current = {
+                (item.price_list_id, item.product_id): item
+                for item in PriceListItem.objects.filter(
+                    price_list__in=[retail, minimum], min_quantity=1
+                )
+            }
+            new_items, changed = [], []
+            for product, values in priced:
+                for price_list, column in ((retail, "market price"), (minimum, "min price")):
+                    price = money(values.get(column))
+                    if price is None:
+                        continue
+                    item = current.get((price_list.pk, product.pk))
+                    if item is None:
+                        new_items.append(
+                            PriceListItem(
+                                price_list=price_list,
+                                product=product,
+                                min_quantity=1,
+                                unit_price=price,
+                            )
+                        )
+                    elif item.unit_price != price:
+                        item.unit_price = price
+                        changed.append(item)
+                    self.report[f"prices set: {price_list.code}"] += 1
+            PriceListItem.objects.bulk_create(new_items, batch_size=1000)
+            PriceListItem.objects.bulk_update(changed, ["unit_price"], batch_size=1000)
             if options["replace"]:
                 self.report["empty categories removed"] = ProductCategory.objects.filter(
                     products__isnull=True, children__isnull=True
@@ -497,15 +550,12 @@ class Command(BaseCommand):
                     products__isnull=True
                 ).delete()[0]
             if options["dry_run"]:
-                self.report["pictures to upload"] = len(uploads)
+                self.report["pictures to upload"] = len(pictures)
                 transaction.set_rollback(True)
-            elif uploads:
-                for product, picture in uploads:
-                    name, data = self.picture(product.sku, picture)
-                    product.image.save(name, ContentFile(data), save=True)
-                    self.report["pictures uploaded"] += 1
 
         if not options["dry_run"]:
+            if pictures:
+                self.upload(pictures)
             from django.core.files.storage import default_storage
 
             for name in self.old_photos:
@@ -515,6 +565,33 @@ class Command(BaseCommand):
                 except Exception:  # noqa: BLE001 - a missing file must not stop the report
                     pass
         self.print_report(options["dry_run"])
+
+    def upload(self, pictures):
+        """Send the pictures to storage eight at a time, then record them in one go. Runs after
+        the products are saved, so a slow upload never holds the database."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        from django.core.files.storage import default_storage
+
+        field = Product._meta.get_field("image")
+        self.stdout.write(f"Uploading {len(pictures)} pictures...")
+
+        def send(item):
+            product, data = item
+            name, payload = self.picture(product.sku, data)
+            return product, default_storage.save(
+                field.generate_filename(product, name), ContentFile(payload)
+            )
+
+        done = []
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for index, (product, saved) in enumerate(pool.map(send, pictures), start=1):
+                product.image.name = saved
+                done.append(product)
+                if index % 250 == 0:
+                    self.stdout.write(f"  {index} of {len(pictures)}")
+        Product.objects.bulk_update(done, ["image"], batch_size=500)
+        self.report["pictures uploaded"] = len(done)
 
     @staticmethod
     def picture(sku: str, data: bytes) -> tuple[str, bytes]:
