@@ -730,3 +730,38 @@ def test_proforma_quotation_and_frozen_stock(
     after = admin_api.get(f"{QT}{quote['id']}/").json()
     assert after["frozen_warehouse"] is None and after["is_proforma"] is False
     assert reserved_quantity(stocked, downlight) == 0
+
+
+def test_paid_invoice_can_still_be_found_and_delivered(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    """A paid invoice (e.g. paid at the till) still lists for delivery notes and returns."""
+    invoice = post_invoice(
+        admin_api, kuwait, showroom1, customer, [line(downlight, "3", "5")], warehouse=stocked.id
+    )
+    draft = admin_api.post(
+        INV, invoice_payload(kuwait, showroom1, customer, [line(downlight)]), format="json"
+    ).json()
+    Invoice.objects.filter(pk=invoice["id"]).update(status=Invoice.Status.PAID)
+
+    def ids(**query):
+        return {
+            row["id"]
+            for row in admin_api.get(INV, {"company": kuwait.id, **query}).json()["results"]
+        }
+
+    assert invoice["id"] in ids(issued="true") and draft["id"] not in ids(issued="true")
+    assert invoice["id"] not in ids(open="true")
+    made = admin_api.post(
+        DN,
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "invoice": invoice["id"],
+            "warehouse": stocked.id,
+            "lines": [{"invoice_line": invoice["lines"][0]["id"], "quantity": "3"}],
+        },
+        format="json",
+    )
+    assert made.status_code == 201, made.json()
+    assert admin_api.post(f"{DN}{made.json()['id']}/post/").status_code == 200

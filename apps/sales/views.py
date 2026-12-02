@@ -189,10 +189,16 @@ class QuotationViewSet(BranchDocumentViewSet):
 
 class InvoiceFilter(DateRangeFilter):
     open = django_filters.BooleanFilter(method="filter_open")
+    # Posted and not cancelled, paid or not: what can still be delivered or returned.
+    issued = django_filters.BooleanFilter(method="filter_issued")
 
     class Meta:
         model = Invoice
         fields = ["company", "branch", "customer", "status", "salesperson", "project", "work_order"]
+
+    def filter_issued(self, queryset, name, value):
+        issued = (Invoice.Status.POSTED, Invoice.Status.PARTIALLY_PAID, Invoice.Status.PAID)
+        return queryset.filter(status__in=issued) if value else queryset.exclude(status__in=issued)
 
     def filter_open(self, queryset, name, value):
         open_statuses = (Invoice.Status.POSTED, Invoice.Status.PARTIALLY_PAID)
