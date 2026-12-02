@@ -197,3 +197,15 @@ def test_reminders_between_colleagues(api, make_user, make_role, kuwait, uae):
     assert [row["message"] for row in inbox] == ["Call Fahad back"]  # the dated one waits
     assert api.post(f"/api/v1/reminders/{inbox[0]['id']}/done/").json() == {"done": True}
     assert api.get("/api/v1/reminders/").json() == []
+
+
+def test_login_with_the_previous_systems_username(api, make_user):
+    make_user(username="Hawally_Big_Showroom", email="Hawally@Alburhan.test")
+    for given in ("Hawally Big Showroom", "hawally_big_showroom", "hawally@alburhan.test"):
+        response = api.post("/api/v1/auth/login/", {"email": given, "password": "pass-12345"})
+        assert response.status_code == 200, (given, response.json())
+        assert "access" in response.json()
+    wrong = api.post("/api/v1/auth/login/", {"email": "Hawally Big Showroom", "password": "nope"})
+    assert wrong.status_code == 401
+    nobody = api.post("/api/v1/auth/login/", {"email": "Nobody Here", "password": "pass-12345"})
+    assert nobody.status_code == 401

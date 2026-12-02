@@ -9,6 +9,7 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.views import TokenObtainPairView
 
 from apps.core.images import ImageUploadSerializer
@@ -24,9 +25,29 @@ from .serializers import (
 )
 
 
-class LoginView(TokenObtainPairView):
-    """Email + password → {access, refresh}. Rate-limited per client IP."""
+class LoginSerializer(TokenObtainPairSerializer):
+    """Sign in with the email address or the username staff used in the previous system
+    ("Hawally Big Showroom" finds Hawally_Big_Showroom); case does not matter."""
 
+    def validate(self, attrs):
+        given = (attrs.get(self.username_field) or "").strip()
+        if given:
+            match = (
+                User.objects.filter(email__iexact=given).first()
+                or User.objects.filter(username__iexact=given).first()
+                or User.objects.filter(
+                    username__iexact=" ".join(given.split()).replace(" ", "_")
+                ).first()
+            )
+            if match is not None:
+                attrs[self.username_field] = match.email
+        return super().validate(attrs)
+
+
+class LoginView(TokenObtainPairView):
+    """Email or username + password → {access, refresh}. Rate-limited per client IP."""
+
+    serializer_class = LoginSerializer
     throttle_classes = [ScopedRateThrottle]
     throttle_scope = "login"
 
