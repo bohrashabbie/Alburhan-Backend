@@ -1,4 +1,7 @@
-from django.db.models import Count
+import re
+
+from django.db.models import Count, Q, Value
+from django.db.models.functions import Replace
 from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
@@ -34,6 +37,25 @@ class CustomerViewSet(CompanyScopedModelViewSet):
         # Searching by contact name joins contacts; keep one row per customer.
         queryset = super().get_queryset()
         return queryset.distinct() if self.request.query_params.get("search") else queryset
+
+    def filter_queryset(self, queryset):
+        # A phone number is found however it was typed: "99887766" finds "+965 9988 7766".
+        term = (self.request.query_params.get("search") or "").strip()
+        digits = re.sub(r"\D", "", term)
+        if len(digits) < 4 or not re.fullmatch(r"[+\d\s()-]+", term):
+            return super().filter_queryset(queryset)
+        bare = lambda field: Replace(  # noqa: E731
+            Replace(Replace(field, Value(" "), Value("")), Value("-"), Value("")),
+            Value("+"),
+            Value(""),
+        )
+        matched = queryset.annotate(
+            mobile_digits=bare("mobile"), phone_digits=bare("phone")
+        ).filter(Q(mobile_digits__contains=digits) | Q(phone_digits__contains=digits))
+        for backend in self.filter_backends:
+            if backend.__name__ != "SearchFilter":
+                matched = backend().filter_queryset(self.request, matched, self)
+        return matched
 
     action_permissions = {"import_csv": "partners.customer.create"}
 

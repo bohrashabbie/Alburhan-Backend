@@ -161,6 +161,14 @@ class Sale(CompanyScopedModel):
     )
     void_reason = models.CharField(max_length=255, blank=True)
     coupon_code = models.CharField(max_length=40, blank=True)
+    stock_sources = models.JSONField(
+        default=list,
+        blank=True,
+        help_text=_(
+            "Which store each item was taken from: [{product, sku, warehouse, warehouse_name, "
+            "quantity, delivery}]. Not printed on the receipt; the back office sees it."
+        ),
+    )
 
     class Meta:
         ordering = ["-created_at", "-id"]

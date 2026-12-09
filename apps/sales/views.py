@@ -7,6 +7,7 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.access.services import is_company_admin
 from apps.core.permissions import ErpPermission
 from apps.core.viewsets import (
     AuditedViewSetMixin,
@@ -84,14 +85,15 @@ class QuotationFilter(DateRangeFilter):
 
 class QuotationViewSet(BranchDocumentViewSet):
     queryset = Quotation.objects.select_related(
-        "customer", "branch", "salesperson", "invoice", "project", "frozen_warehouse"
+        "customer", "branch", "salesperson", "created_by", "invoice", "project", "frozen_warehouse"
     ).prefetch_related(
+        "customer__contacts",
         Prefetch(
             "lines",
             queryset=QuotationLine.objects.select_related(
-                "product", "product__uom", "product__category"
+                "product", "product__uom", "product__category", "product__brand"
             ),
-        )
+        ),
     )
     serializer_class = serializers.QuotationSerializer
     permission_resource = "sales.quotation"
@@ -102,10 +104,27 @@ class QuotationViewSet(BranchDocumentViewSet):
         "freeze": "sales.quotation.freeze",
         "history": "sales.quotation.view",
         "unfreeze": "sales.quotation.freeze",
+        "xlsx": "sales.quotation.view",
     }
     filterset_class = QuotationFilter
     search_fields = ["number", "reference", "customer__name", "customer__code"]
     ordering_fields = ["date", "number", "total", "created_at"]
+
+    @action(detail=True, methods=["get"])
+    def xlsx(self, request, pk=None):
+        """The quotation as an Excel file, in Al-Burhan's own quotation layout."""
+        from django.http import HttpResponse
+
+        from .quotation_xlsx import build_quotation_xlsx
+
+        quotation = self.get_object()
+        name = (quotation.number or f"draft-quotation-{quotation.pk}").replace("/", "-")
+        response = HttpResponse(
+            build_quotation_xlsx(quotation),
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+        response["Content-Disposition"] = f'attachment; filename="{name}.xlsx"'
+        return response
 
     @action(detail=True, methods=["post"])
     def send(self, request, pk=None):
@@ -226,6 +245,13 @@ class InvoiceViewSet(BranchDocumentViewSet):
     filterset_class = InvoiceFilter
     search_fields = ["number", "reference", "customer__name", "customer__code"]
     ordering_fields = ["date", "number", "total", "due_date", "created_at"]
+
+    def perform_destroy(self, instance):
+        # Shop staff may hold "delete invoices" through an old role; only an administrator of
+        # the whole company may actually delete one.
+        if not is_company_admin(self.request.user, instance.company_id):
+            raise PermissionDenied("Only an administrator can delete invoices.")
+        super().perform_destroy(instance)
 
     @action(detail=True, methods=["post"])
     def post(self, request, pk=None):

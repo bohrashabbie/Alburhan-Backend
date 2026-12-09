@@ -3,6 +3,7 @@ from decimal import Decimal
 from rest_framework import serializers
 from rest_framework.validators import UniqueValidator
 
+from apps.core.autocode import AutoCodeMixin
 from apps.core.images import image_url
 
 from .models import (
@@ -19,7 +20,10 @@ from .models import (
 AUDIT_FIELDS = ["created_at", "updated_at", "created_by", "updated_by"]
 
 
-class BrandSerializer(serializers.ModelSerializer):
+class BrandSerializer(AutoCodeMixin, serializers.ModelSerializer):
+    code_style = "slug"
+    code_scope = None
+
     class Meta:
         model = Brand
         fields = [
@@ -35,7 +39,9 @@ class BrandSerializer(serializers.ModelSerializer):
         read_only_fields = AUDIT_FIELDS
 
 
-class ProductCategorySerializer(serializers.ModelSerializer):
+class ProductCategorySerializer(AutoCodeMixin, serializers.ModelSerializer):
+    code_style = "slug"
+    code_scope = None
     product_count = serializers.IntegerField(read_only=True, default=0)
     image_url = serializers.SerializerMethodField()
 
@@ -67,7 +73,9 @@ class ProductCategorySerializer(serializers.ModelSerializer):
         return parent
 
 
-class UnitOfMeasureSerializer(serializers.ModelSerializer):
+class UnitOfMeasureSerializer(AutoCodeMixin, serializers.ModelSerializer):
+    code_style = "upper"
+    code_scope = None
     base_unit_code = serializers.CharField(source="base_unit.code", read_only=True, default=None)
 
     def validate(self, attrs):
@@ -190,7 +198,9 @@ class ProductSerializer(serializers.ModelSerializer):
         return value
 
 
-class PriceListSerializer(serializers.ModelSerializer):
+class PriceListSerializer(AutoCodeMixin, serializers.ModelSerializer):
+    code_style = "slug"
+    code_scope = "company"
     item_count = serializers.IntegerField(read_only=True, default=0)
 
     class Meta:

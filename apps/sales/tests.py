@@ -765,3 +765,46 @@ def test_paid_invoice_can_still_be_found_and_delivered(
     )
     assert made.status_code == 201, made.json()
     assert admin_api.post(f"{DN}{made.json()['id']}/post/").status_code == 200
+
+
+def test_only_an_administrator_deletes_invoices(
+    api, make_role, make_user, kuwait, books, showroom1, customer, downlight
+):
+    from apps.access.catalog import ADMIN_ROLE_CODE
+    from apps.access.models import Role
+
+    shop = make_role("shop", "sales.invoice.view", "sales.invoice.create", "sales.invoice.delete")
+    api.force_authenticate(make_user((shop, kuwait, None)))
+    draft = api.post(
+        INV,
+        invoice_payload(kuwait, showroom1, customer, [line(downlight, "1", "5")]),
+        format="json",
+    ).json()
+    refused = api.delete(f"{INV}{draft['id']}/")
+    assert refused.status_code == 403
+    assert refused.json()["message"] == "Only an administrator can delete invoices."
+
+    admin = Role.objects.get(code=ADMIN_ROLE_CODE)
+    api.force_authenticate(make_user((admin, kuwait, None)))
+    assert api.delete(f"{INV}{draft['id']}/").status_code == 204
+
+
+def test_quotation_downloads_as_excel_in_the_house_layout(
+    admin_api, kuwait, books, showroom1, customer, downlight
+):
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    payload = invoice_payload(
+        kuwait, showroom1, customer, [line(downlight, "4", "8.500", discount="10")]
+    )
+    quotation = admin_api.post("/api/v1/sales/quotations/", payload, format="json").json()
+    response = admin_api.get(f"/api/v1/sales/quotations/{quotation['id']}/xlsx/")
+    assert response.status_code == 200
+    assert response["Content-Disposition"].endswith('.xlsx"')
+    sheet = load_workbook(BytesIO(response.content)).active
+    cells = {cell.value for row in sheet.iter_rows() for cell in row if cell.value}
+    assert {"QUOTATION", "Client", "Product Code/No.", "MS-DL-10W", "Terms & Condition"} <= cells
+    assert "DISCOUNT GIVEN 10% (KD)" in cells
+    assert "THIRTY DINARS & SIX HUNDRED FILS ONLY" in cells  # 4 × 8.500 − 10%

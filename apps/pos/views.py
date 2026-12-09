@@ -7,6 +7,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
+from apps.catalog.models import Product
 from apps.core.viewsets import CompanyScopedModelViewSet, CompanyScopedViewSetMixin
 
 from . import serializers
@@ -18,6 +19,7 @@ from .services import (
     make_sale,
     open_shift,
     register_catalog,
+    stock_by_store,
     usable_coupon,
     usable_gift_card,
     void_sale,
@@ -40,7 +42,7 @@ class RegisterViewSet(CompanyScopedModelViewSet):
     )
     serializer_class = serializers.RegisterSerializer
     permission_resource = "pos.register"
-    action_permissions = {"catalog": "pos.sale.create"}
+    action_permissions = {"catalog": "pos.sale.create", "stock": "pos.sale.create"}
     branch_lookup = "branch"
     branch_field = "branch"
     filterset_fields = ["company", "branch", "is_active"]
@@ -65,6 +67,15 @@ class RegisterViewSet(CompanyScopedModelViewSet):
                 limit=min(int(request.query_params.get("limit", 60) or 60), 200),
             )
         )
+
+    @action(detail=True, methods=["get"])
+    def stock(self, request, pk=None):
+        """Free stock of ?product= in every store of the company, to take an order from several."""
+        register = get_object_or_404(self.get_queryset(), pk=pk)
+        product = get_object_or_404(
+            Product.objects.all(), pk=request.query_params.get("product") or 0
+        )
+        return Response(stock_by_store(register, product))
 
 
 class ShiftFilter(django_filters.FilterSet):

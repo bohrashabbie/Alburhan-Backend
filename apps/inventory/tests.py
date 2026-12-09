@@ -685,3 +685,40 @@ def test_count_fill_by_category_and_transfer_from_csv(
         format="multipart",
     )
     assert refused.status_code == 400 and "NOPE" in refused.json()["fields"]["file"]
+
+
+def test_transfer_can_add_a_product_not_in_the_catalogue(
+    admin_api, kuwait, books, warehouses, downlight
+):
+    body = {
+        "warehouse": warehouses["kw_main"].id,
+        "name": "Track light 30W black",
+        "name_ar": "سبوت تراك",
+        "category": downlight.category_id,
+        "uom": downlight.uom_id,
+        "quantity": "6",
+        "unit_cost": "3",
+    }
+    response = admin_api.post(f"{TRF}manual-product/", body, format="json")
+    assert response.status_code == 201, response.json()
+    added = response.json()
+    assert added["product"]["sku"] == "TRACK-LIGHT-30W-BLACK" and added["adjustment"]
+
+    transfer = admin_api.post(
+        TRF,
+        {
+            "company": kuwait.id,
+            "from_warehouse": warehouses["kw_main"].id,
+            "to_warehouse": warehouses["kw_sr1"].id,
+            "date": "2026-06-01",
+            "lines": [{"product": added["product"]["id"], "quantity": "6"}],
+        },
+        format="json",
+    ).json()
+    sent = admin_api.post(f"{TRF}{transfer['id']}/dispatch/")
+    assert sent.status_code == 200, sent.json()
+
+    again = admin_api.post(
+        f"{TRF}manual-product/", {**body, "sku": "track-light-30w-black"}, format="json"
+    )
+    assert again.status_code == 400 and "already exists" in again.json()["fields"]["sku"]

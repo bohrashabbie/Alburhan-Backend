@@ -1,5 +1,7 @@
 from rest_framework import serializers
 
+from apps.core.autocode import AutoCodeMixin
+
 from .models import Branch, Company, Country, Currency, DocumentSequence, ExchangeRate, Warehouse
 
 AUDIT_FIELDS = ["created_at", "updated_at", "created_by", "updated_by"]
@@ -47,7 +49,7 @@ class CompanySerializer(serializers.ModelSerializer):
         return company.logo.url if company.logo else None
 
 
-class BranchSerializer(serializers.ModelSerializer):
+class BranchSerializer(AutoCodeMixin, serializers.ModelSerializer):
     class Meta:
         model = Branch
         fields = [
@@ -66,7 +68,7 @@ class BranchSerializer(serializers.ModelSerializer):
         read_only_fields = AUDIT_FIELDS
 
 
-class WarehouseSerializer(serializers.ModelSerializer):
+class WarehouseSerializer(AutoCodeMixin, serializers.ModelSerializer):
     class Meta:
         model = Warehouse
         fields = [

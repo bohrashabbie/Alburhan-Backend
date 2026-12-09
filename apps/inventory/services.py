@@ -1,5 +1,6 @@
 """The stock engine. Every quantity change goes through `move`, inside the caller's transaction."""
 
+import re
 from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
@@ -19,6 +20,7 @@ from .models import (
     ProductCost,
     Reservation,
     StockAdjustment,
+    StockAdjustmentLine,
     StockBalance,
     StockCount,
     StockMove,
@@ -619,3 +621,49 @@ def slow_moving(company, days: int, today: date | None = None) -> list[dict]:
                 }
             )
     return sorted(result, key=lambda r: -r["days_idle"])
+
+
+@transaction.atomic
+def register_manual_product(user, data: dict) -> tuple[Product, StockAdjustment | None]:
+    """Put a product that isn't in the catalogue yet into the catalogue, and book the quantity
+    in hand into the sending store, so it can go on a transfer straight away."""
+    warehouse = data["warehouse"]
+    sku = (data.get("sku") or "").strip().upper()
+    if sku:
+        if Product.objects.filter(sku__iexact=sku).exists():
+            raise StockError(f"A product with the code {sku} already exists.", "sku")
+    else:
+        base = re.sub(r"[^A-Z0-9]+", "-", data["name"].upper()).strip("-")[:40] or "ITEM"
+        sku, number = base, 2
+        while Product.objects.filter(sku__iexact=sku).exists():
+            sku = f"{base}-{number}"
+            number += 1
+    product = Product.objects.create(
+        sku=sku,
+        name=data["name"].strip(),
+        name_ar=(data.get("name_ar") or "").strip(),
+        category=data["category"],
+        uom=data["uom"],
+        notes=f"Added from a transfer at {warehouse.name}.",
+        created_by=user,
+        updated_by=user,
+    )
+    adjustment = None
+    if data.get("quantity"):
+        adjustment = StockAdjustment.objects.create(
+            company=warehouse.company,
+            date=timezone.localdate(),
+            warehouse=warehouse,
+            reason=StockAdjustment.Reason.CORRECTION,
+            note=f"{product.sku} added to the catalogue from a transfer",
+            created_by=user,
+            updated_by=user,
+        )
+        StockAdjustmentLine.objects.create(
+            adjustment=adjustment,
+            product=product,
+            quantity=data["quantity"],
+            unit_cost=data.get("unit_cost"),
+        )
+        adjustment = post_adjustment(adjustment, user)
+    return product, adjustment

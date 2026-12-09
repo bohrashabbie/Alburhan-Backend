@@ -29,3 +29,41 @@ def get_unit_price(
         .first()
     )
     return item.unit_price if item else None
+
+
+def spec_text(product) -> str:
+    """The product's specification as lines of text, the way Al-Burhan's quotations describe
+    an item: brand, power and name, light figures, then size, finish and body."""
+    if product is None:
+        return ""
+    lines = []
+    if product.brand_id:
+        lines.append(product.brand.name.upper())
+    watts = f"{product.wattage.normalize():f}W, " if product.wattage else ""
+    voltage = f"{product.input_voltage}, " if product.input_voltage else ""
+    lines.append(f"{watts}{voltage}{product.name}".strip(", "))
+    light = [
+        f"{product.lumens}lm" if product.lumens else "",
+        product.cct,
+        f"CRI>{product.cri}" if product.cri else "",
+        product.ip_rating,
+        f"{product.beam_angle} beam" if product.beam_angle else "",
+    ]
+    if any(light):
+        lines.append(", ".join(part for part in light if part))
+    for label, value in (
+        ("Chip", product.led_source),
+        ("Driver", product.driver),
+        ("Size", product.dimensions),
+        ("Cut-out", product.cutout),
+        ("Mounting", product.mounting),
+        ("Cover", product.cover),
+        ("Finish", product.finish),
+        ("Body", product.body_material),
+        ("Working hours", f">{product.lifetime_hours:,}Hrs" if product.lifetime_hours else ""),
+    ):
+        if value:
+            lines.append(f"{label}-{value}")
+    if product.description:
+        lines.append(product.description)
+    return "\n".join(lines)

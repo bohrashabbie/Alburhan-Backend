@@ -57,7 +57,9 @@ class SalesLineMixin(models.Model):
     description = models.CharField(max_length=255, blank=True)
     quantity = QuantityField(default=Decimal("1"))
     unit_price = MoneyField()
-    discount_percent = models.DecimalField(max_digits=5, decimal_places=2, default=ZERO)
+    # Six decimals so a discount given as an amount at the till (e.g. 1.000 KD off 4.650)
+    # comes out to the exact fils.
+    discount_percent = models.DecimalField(max_digits=9, decimal_places=6, default=ZERO)
     tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=ZERO)
     net_amount = MoneyField(help_text=_("After discount, before VAT."))
     tax_amount = MoneyField()

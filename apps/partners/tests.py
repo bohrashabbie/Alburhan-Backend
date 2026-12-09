@@ -161,3 +161,17 @@ def test_supplier_requires_company_wide_role(api, make_role, make_user, kuwait, 
     api.force_authenticate(make_user((buyer, kuwait, showroom1)))
     response = api.post(SUPPLIERS, {"company": kuwait.id, "name": "X", "currency": "KWD"})
     assert response.status_code == 403
+
+
+def test_customer_found_by_phone_however_typed(api, make_user, kuwait):
+    api.force_authenticate(make_user(is_superuser=True))
+    url = "/api/v1/partners/customers/"
+    made = api.post(
+        url, {"company": kuwait.id, "name": "Ahmad", "mobile": "+965 9988 7766"}, format="json"
+    )
+    assert made.status_code == 201, made.json()
+    for typed in ("99887766", "9988 7766", "+96599887766"):
+        rows = api.get(url, {"company": kuwait.id, "search": typed}).json()["results"]
+        assert [row["name"] for row in rows] == ["Ahmad"], typed
+    assert api.get(url, {"company": kuwait.id, "search": "5555"}).json()["results"] == []
+    assert api.get(url, {"company": kuwait.id, "search": "ahm"}).json()["count"] == 1

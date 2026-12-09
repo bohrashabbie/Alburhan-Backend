@@ -3,7 +3,7 @@ from decimal import Decimal
 from django.db import transaction
 from rest_framework import serializers
 
-from apps.catalog.models import Product
+from apps.catalog.models import Product, ProductCategory, UnitOfMeasure
 from apps.organization.models import Warehouse
 
 from .models import (
@@ -432,3 +432,20 @@ class StockEntrySerializer(serializers.Serializer):
     reason = serializers.ChoiceField(choices=["opening", "correction"])
     note = serializers.CharField(allow_blank=True, required=False, default="")
     entries = StockEntryLineSerializer(many=True, allow_empty=False)
+
+
+class ManualProductSerializer(serializers.Serializer):
+    """A product typed into a transfer that isn't in the catalogue yet."""
+
+    warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
+    sku = serializers.CharField(max_length=50, required=False, allow_blank=True, default="")
+    name = serializers.CharField(max_length=200)
+    name_ar = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+    category = serializers.PrimaryKeyRelatedField(queryset=ProductCategory.objects.all())
+    uom = serializers.PrimaryKeyRelatedField(queryset=UnitOfMeasure.objects.all())
+    quantity = serializers.DecimalField(
+        max_digits=18, decimal_places=4, min_value=Decimal(0), default=Decimal(0)
+    )
+    unit_cost = serializers.DecimalField(
+        max_digits=18, decimal_places=4, min_value=Decimal(0), required=False, allow_null=True
+    )

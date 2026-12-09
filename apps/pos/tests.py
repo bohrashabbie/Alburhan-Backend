@@ -542,3 +542,85 @@ def test_gift_card_is_sold_spent_and_refunded(admin_api, kuwait, shift, downligh
     assert voided.status_code == 200, voided.json()
     card.refresh_from_db()
     assert card.balance == Decimal("10.000")  # back on the card
+
+
+# --- Several stores, discount as an amount -------------------------------------------------------
+
+
+def test_big_order_takes_stock_from_several_stores(
+    admin_api, kuwait, register, shift, downlight, warehouses
+):
+    move(
+        kuwait,
+        warehouses["kw_main"],
+        downlight,
+        StockStatus.AVAILABLE,
+        Decimal(10),
+        on_date=date(2026, 3, 1),
+        move_type=StockMove.MoveType.ADJUSTMENT,
+        affects_cost=True,
+        unit_cost=Decimal("2"),
+    )
+    stores = admin_api.get(f"{REG}{register.id}/stock/", {"product": downlight.id}).json()
+    assert stores[0]["is_register_store"] and stores[0]["free"] == "20"
+    assert {row["code"]: row["free"] for row in stores} == {"SR1": "20", "MAIN": "10", "SR2": "0"}
+
+    line = {
+        "product": downlight.id,
+        "quantity": "25",
+        "sources": [
+            {"warehouse": warehouses["kw_sr1"].id, "quantity": "18"},
+            {"warehouse": warehouses["kw_main"].id, "quantity": "7"},
+        ],
+    }
+    response = admin_api.post(
+        f"{SALES}checkout/",
+        cart(shift["id"], [line], [{"method": "cash", "amount": "112.500"}]),
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    sale = response.json()
+    assert qty(warehouses["kw_sr1"], downlight) == Decimal(2)
+    assert qty(warehouses["kw_main"], downlight) == Decimal(3)
+    assert [(s["warehouse_name"], s["quantity"]) for s in sale["stock_sources"]] == [
+        ("SR1", "18"),
+        ("Main", "7"),
+    ]
+    assert Invoice.objects.get(pk=sale["invoice"]).deliveries.count() == 2
+
+    # The store quantities must add up to the line.
+    line["sources"][1]["quantity"] = "5"
+    response = admin_api.post(
+        f"{SALES}checkout/",
+        cart(shift["id"], [line], [{"method": "cash", "amount": "112.500"}]),
+        format="json",
+    )
+    assert response.status_code == 400
+    assert "add up to 23" in response.json()["fields"]["lines"]
+
+
+def test_discount_given_as_an_amount_is_exact(admin_api, register, shift, downlight):
+    response = admin_api.post(
+        f"{SALES}checkout/",
+        cart(
+            shift["id"],
+            [{"product": downlight.id, "quantity": "3", "discount_amount": "1.100"}],
+            [{"method": "cash", "amount": "12.400"}],
+        ),
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    sale = response.json()
+    assert sale["total"] == "12.400"  # 3 × 4.500 − 1.100
+    assert sale["lines"][0]["discount_percent"] == "8.148148"
+
+    too_much = admin_api.post(
+        f"{SALES}checkout/",
+        cart(
+            shift["id"],
+            [{"product": downlight.id, "quantity": "1", "discount_amount": "5"}],
+            [{"method": "cash", "amount": "1"}],
+        ),
+        format="json",
+    )
+    assert too_much.status_code == 400

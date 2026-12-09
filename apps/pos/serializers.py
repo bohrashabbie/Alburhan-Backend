@@ -4,6 +4,9 @@ from rest_framework import serializers
 
 from apps.accounting.models import Journal
 from apps.catalog.models import Product
+from apps.core.autocode import AutoCodeMixin
+from apps.core.fields import PercentSerializerField
+from apps.organization.models import Warehouse
 from apps.partners.models import Customer
 
 from .models import Coupon, GiftCard, Register, Sale, SalePayment, Shift
@@ -17,7 +20,7 @@ def _same_company(value, company, field):
         raise serializers.ValidationError({field: "Choose one from the same company."})
 
 
-class RegisterSerializer(serializers.ModelSerializer):
+class RegisterSerializer(AutoCodeMixin, serializers.ModelSerializer):
     branch_name = serializers.CharField(source="branch.name", read_only=True)
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
     price_list_name = serializers.CharField(source="price_list.name", read_only=True, default=None)
@@ -171,12 +174,24 @@ class CloseShiftSerializer(serializers.Serializer):
     notes = serializers.CharField(allow_blank=True, required=False, default="")
 
 
+class CartSourceSerializer(serializers.Serializer):
+    warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
+    quantity = serializers.DecimalField(max_digits=18, decimal_places=4)
+
+
 class CartLineSerializer(serializers.Serializer):
     product = serializers.PrimaryKeyRelatedField(
         queryset=Product.objects.select_related("uom", "category")
     )
     quantity = serializers.DecimalField(max_digits=18, decimal_places=4, default=Decimal(1))
-    discount_percent = serializers.DecimalField(max_digits=5, decimal_places=2, default=Decimal(0))
+    discount_percent = serializers.DecimalField(max_digits=9, decimal_places=6, default=Decimal(0))
+    discount_amount = serializers.DecimalField(
+        max_digits=18,
+        decimal_places=3,
+        default=Decimal(0),
+        help_text="Money off the whole line; used instead of the percent when above zero.",
+    )
+    sources = CartSourceSerializer(many=True, required=False, default=list)
 
 
 class CartPaymentSerializer(serializers.Serializer):
@@ -226,9 +241,10 @@ class SaleLineSerializer(serializers.Serializer):
     name_ar = serializers.CharField(source="product.name_ar")
     uom = serializers.CharField(source="product.uom.code")
     category_name = serializers.CharField(source="product.category.name", default=None)
+    category_name_ar = serializers.CharField(source="product.category.name_ar", default="")
     quantity = serializers.DecimalField(max_digits=18, decimal_places=4)
     unit_price = serializers.DecimalField(max_digits=18, decimal_places=3)
-    discount_percent = serializers.DecimalField(max_digits=5, decimal_places=2)
+    discount_percent = PercentSerializerField()
     tax_rate = serializers.DecimalField(max_digits=5, decimal_places=2)
     net_amount = serializers.DecimalField(max_digits=18, decimal_places=3)
     tax_amount = serializers.DecimalField(max_digits=18, decimal_places=3)
@@ -294,6 +310,7 @@ class SaleSerializer(serializers.ModelSerializer):
             "receipt_footer",
             "lines",
             "payments",
+            "stock_sources",
             "created_at",
         ]
         read_only_fields = fields
@@ -326,7 +343,9 @@ class CouponSerializer(serializers.ModelSerializer):
         return value.strip().upper()
 
 
-class GiftCardSerializer(serializers.ModelSerializer):
+class GiftCardSerializer(AutoCodeMixin, serializers.ModelSerializer):
+    code_style = "number"
+    code_scope = "company"
     customer_name = serializers.CharField(source="customer.name", read_only=True, default=None)
     paid_into_name = serializers.CharField(source="paid_into.name", read_only=True)
 

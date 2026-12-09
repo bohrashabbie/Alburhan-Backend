@@ -123,6 +123,7 @@ class TransferViewSet(CompanyScopedModelViewSet):
         "send": "inventory.transfer.dispatch",
         "receive": "inventory.transfer.receive",
         "import_csv": "inventory.transfer.create",
+        "manual_product": "inventory.transfer.create",
     }
     branch_lookup = ("from_warehouse__branch", "to_warehouse__branch")
     filterset_fields = ["company", "from_warehouse", "to_warehouse", "status"]
@@ -204,6 +205,38 @@ class TransferViewSet(CompanyScopedModelViewSet):
         serializer.is_valid(raise_exception=True)
         self.perform_create(serializer)
         return Response(serializer.data, status=201)
+
+    @extend_schema(request=serializers.ManualProductSerializer)
+    @action(detail=False, methods=["post"], url_path="manual-product")
+    def manual_product(self, request):
+        """A product that isn't in the catalogue: it is added to the catalogue, and the quantity
+        in hand is booked into the sending store so the transfer can be sent."""
+        from .services import register_manual_product
+
+        data = serializers.ManualProductSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        warehouse = data.validated_data["warehouse"]
+        if not request.user.has_erp_permission(
+            "inventory.transfer.create", warehouse.company_id, warehouse.branch_id
+        ):
+            raise PermissionDenied("You can't send stock from that warehouse.")
+        try:
+            product, adjustment = register_manual_product(request.user, data.validated_data)
+        except StockError as exc:
+            _raise(exc)
+        return Response(
+            {
+                "product": {
+                    "id": product.pk,
+                    "sku": product.sku,
+                    "name": product.name,
+                    "name_ar": product.name_ar,
+                    "uom": product.uom.code,
+                },
+                "adjustment": adjustment.number if adjustment else None,
+            },
+            status=201,
+        )
 
 
 class CountViewSet(WarehouseDocumentViewSet):

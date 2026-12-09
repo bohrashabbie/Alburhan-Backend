@@ -15,6 +15,7 @@ from apps.catalog.services import active_price_list_q, get_unit_price
 from apps.core.fields import round_money
 from apps.core.images import image_url
 from apps.inventory.models import Reservation, StockBalance, StockStatus
+from apps.organization.models import Warehouse
 from apps.organization.services import currency_decimals, next_document_number
 from apps.sales.models import (
     CreditNote,
@@ -300,6 +301,68 @@ def close_shift(shift: Shift, user, closing_cash: Decimal, notes: str = "") -> S
 
 # --- Sales ---------------------------------------------------------------------------------------
 
+PERCENT_STEP = Decimal("0.000001")
+
+
+def _line_sources(company, register, product, quantity, line) -> list[tuple[Warehouse, Decimal]]:
+    """Where a line's goods come from: [(warehouse, quantity)]. Empty `sources` = all from the
+    till's own store. Quantities taken from several stores must add up to the line."""
+    sources = [s for s in (line.get("sources") or []) if s["quantity"] > 0]
+    if not sources:
+        return [(register.warehouse, quantity)]
+    taken = sum((s["quantity"] for s in sources), ZERO)
+    if taken != quantity:
+        raise PosError(
+            f"{product.sku}: the store quantities add up to {_qty(taken)}, not {_qty(quantity)}.",
+            "lines",
+        )
+    merged: dict[int, tuple[Warehouse, Decimal]] = {}
+    for source in sources:
+        warehouse = source["warehouse"]
+        if warehouse.company_id != company.pk or not warehouse.is_active:
+            raise PosError(f"{product.sku}: choose a store of this company.", "lines")
+        before = merged.get(warehouse.pk, (warehouse, ZERO))[1]
+        merged[warehouse.pk] = (warehouse, before + source["quantity"])
+    return list(merged.values())
+
+
+def stock_by_store(register: Register, product: Product) -> list[dict]:
+    """Free stock of one product in every active store of the company, the till's own first,
+    for taking a large order from several stores."""
+    warehouses = list(
+        Warehouse.objects.filter(company=register.company_id, is_active=True)
+        .exclude(warehouse_type=Warehouse.WarehouseType.TRANSIT)
+        .select_related("branch")
+    )
+    ids = [w.pk for w in warehouses]
+    on_hand = dict(
+        StockBalance.objects.filter(
+            warehouse_id__in=ids, product=product, status=StockStatus.AVAILABLE
+        ).values_list("warehouse_id", "quantity")
+    )
+    reserved = dict(
+        Reservation.objects.filter(
+            warehouse_id__in=ids, product=product, status=Reservation.Status.ACTIVE
+        )
+        .values("warehouse_id")
+        .annotate(total=Sum("quantity"))
+        .values_list("warehouse_id", "total")
+    )
+    rows = [
+        {
+            "warehouse": w.pk,
+            "code": w.code,
+            "name": w.name,
+            "name_ar": w.name_ar,
+            "branch_name": w.branch.name if w.branch_id else None,
+            "is_register_store": w.pk == register.warehouse_id,
+            "free": _qty(max(on_hand.get(w.pk, ZERO) - reserved.get(w.pk, ZERO), ZERO)),
+        }
+        for w in warehouses
+    ]
+    rows.sort(key=lambda row: (not row["is_register_store"], -Decimal(row["free"]), row["name"]))
+    return rows
+
 
 def _max_discount(company, user) -> Decimal:
     if user.is_superuser or company.pk in companies_with(user, "sales.discount.approve"):
@@ -400,7 +463,9 @@ def make_sale(
         created_by=user,
         updated_by=user,
     )
+    decimals = currency_decimals(company.currency_id)
     invoice_lines = []
+    line_sources: list[list[tuple[Warehouse, Decimal]]] = []
     for index, line in enumerate(lines):
         product: Product = line["product"]
         quantity = line["quantity"]
@@ -411,15 +476,25 @@ def make_sale(
             raise PosError(f"{product.sku}: quantity must be positive.", "lines")
         if not product.uom.allow_decimal and quantity != quantity.to_integral_value():
             raise PosError(f"{product.sku} is sold in whole {product.uom.code}.", "lines")
+        price = get_unit_price(price_list, product, quantity, today)
+        if price is None:
+            raise PosError(f"{product.sku} has no price in {price_list.name}.", "lines")
+        amount_off = line.get("discount_amount") or ZERO
+        if amount_off:
+            # A discount typed as money: turned into the percent that gives exactly that amount.
+            gross = round_money(quantity * price, decimals)
+            if amount_off < 0 or amount_off > gross:
+                raise PosError(
+                    f"{product.sku}: the discount must be between 0 and {gross}.", "lines"
+                )
+            discount = (amount_off * 100 / gross).quantize(PERCENT_STEP) if gross else ZERO
         if discount < 0 or discount > 100:
             raise PosError(f"{product.sku}: discount must be between 0 and 100%.", "lines")
         if discount > max_discount:
             raise PosError(
                 f"{product.sku}: discounts above {max_discount}% need a manager.", "lines"
             )
-        price = get_unit_price(price_list, product, quantity, today)
-        if price is None:
-            raise PosError(f"{product.sku} has no price in {price_list.name}.", "lines")
+        line_sources.append(_line_sources(company, register, product, quantity, line))
         invoice_lines.append(
             InvoiceLine(
                 invoice=invoice,
@@ -438,30 +513,47 @@ def make_sale(
 
     try:
         invoice = post_invoice(invoice, user)
+        # One delivery note per store the goods come from; the till's own store first.
+        by_warehouse: dict[int, tuple[Warehouse, list[tuple[InvoiceLine, Decimal]]]] = {}
+        for ln, sources in zip(invoice.lines.select_related("product"), line_sources, strict=True):
+            if ln.product.product_type != Product.ProductType.STOCK:
+                continue
+            for warehouse, quantity in sources:
+                by_warehouse.setdefault(warehouse.pk, (warehouse, []))[1].append((ln, quantity))
         delivery = None
-        stock_lines = [
-            ln
-            for ln in invoice.lines.select_related("product")
-            if ln.product.product_type == Product.ProductType.STOCK
-        ]
-        if stock_lines:
-            delivery = DeliveryNote.objects.create(
+        stock_sources = []
+        ordered = sorted(
+            by_warehouse.values(), key=lambda item: item[0].pk != register.warehouse_id
+        )
+        for warehouse, picked in ordered:
+            note = DeliveryNote.objects.create(
                 company=company,
                 date=today,
                 invoice=invoice,
-                warehouse=register.warehouse,
+                warehouse=warehouse,
                 delivered_to=customer.name,
-                notes="Taken at the counter",
+                notes="Taken at the counter"
+                if warehouse.pk == register.warehouse_id
+                else f"Taken at the counter, from {warehouse.name}",
                 created_by=user,
                 updated_by=user,
             )
             DeliveryLine.objects.bulk_create(
-                [
-                    DeliveryLine(delivery=delivery, invoice_line=ln, quantity=ln.quantity)
-                    for ln in stock_lines
-                ]
+                [DeliveryLine(delivery=note, invoice_line=ln, quantity=qty) for ln, qty in picked]
             )
-            delivery = post_delivery(delivery, user)
+            note = post_delivery(note, user)
+            delivery = delivery or note
+            stock_sources += [
+                {
+                    "product": ln.product_id,
+                    "sku": ln.product.sku,
+                    "warehouse": warehouse.pk,
+                    "warehouse_name": warehouse.name,
+                    "quantity": _qty(qty),
+                    "delivery": note.number,
+                }
+                for ln, qty in picked
+            ]
 
         sale = Sale.objects.create(
             company=company,
@@ -478,6 +570,7 @@ def make_sale(
             tendered=sum((p["amount"] for p in payments), ZERO),
             change_given=change,
             coupon_code=coupon_row.code if coupon_row else "",
+            stock_sources=stock_sources,
             created_by=user,
             updated_by=user,
         )

@@ -1,6 +1,8 @@
 from django.db import transaction
 from rest_framework import serializers
 
+from apps.core.autocode import AutoCodeMixin
+
 from .cache import invalidate_all
 from .models import Permission, Role, RolePermission, UserRole
 from .services import has_permission
@@ -31,7 +33,9 @@ class PermissionCodesField(serializers.Field):
         return found
 
 
-class RoleSerializer(serializers.ModelSerializer):
+class RoleSerializer(AutoCodeMixin, serializers.ModelSerializer):
+    code_style = "slug"
+    code_scope = None
     permissions = PermissionCodesField(required=False)
 
     class Meta:

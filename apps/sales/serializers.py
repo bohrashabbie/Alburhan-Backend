@@ -5,6 +5,8 @@ from rest_framework import serializers
 
 from apps.access.services import companies_with
 from apps.catalog.models import Product
+from apps.catalog.services import spec_text
+from apps.core.fields import PercentSerializerField
 from apps.core.images import image_url
 from apps.organization.models import Warehouse
 
@@ -43,12 +45,18 @@ class SalesSettingsSerializer(serializers.ModelSerializer):
 
 
 class LineSerializerBase(serializers.ModelSerializer):
+    discount_percent = PercentSerializerField(required=False, default=ZERO)
     sku = serializers.CharField(source="product.sku", read_only=True)
     product_name = serializers.CharField(source="product.name", read_only=True)
     uom = serializers.CharField(source="product.uom.code", read_only=True)
     product_type = serializers.CharField(source="product.product_type", read_only=True)
     category_name = serializers.CharField(
         source="product.category.name", read_only=True, default=None
+    )
+    # Receipts print the Arabic name; Arabic family name when the product has none.
+    product_name_ar = serializers.CharField(source="product.name_ar", read_only=True, default="")
+    category_name_ar = serializers.CharField(
+        source="product.category.name_ar", read_only=True, default=""
     )
     # Shown on printed quotations next to each line.
     product_image = serializers.SerializerMethodField()
@@ -61,9 +69,11 @@ class LineSerializerBase(serializers.ModelSerializer):
         "product",
         "sku",
         "product_name",
+        "product_name_ar",
         "uom",
         "product_type",
         "category_name",
+        "category_name_ar",
         "product_image",
         "description",
         "quantity",
@@ -79,9 +89,15 @@ class LineSerializerBase(serializers.ModelSerializer):
 
 
 class QuotationLineSerializer(LineSerializerBase):
+    # The full specification, printed under the code on Al-Burhan's quotation layout.
+    product_spec = serializers.SerializerMethodField()
+
+    def get_product_spec(self, line) -> str:
+        return spec_text(line.product) if line.product_id else ""
+
     class Meta:
         model = QuotationLine
-        fields = LineSerializerBase.LINE_FIELDS
+        fields = LineSerializerBase.LINE_FIELDS + ["product_spec"]
         read_only_fields = LineSerializerBase.READ_ONLY
 
 
@@ -269,6 +285,18 @@ class QuotationSerializer(SalesDocumentSerializer):
     line_model = QuotationLine
     line_parent = "quotation"
     lines = QuotationLineSerializer(many=True)
+    prepared_by_name = serializers.SerializerMethodField()
+    attention = serializers.SerializerMethodField()
+
+    def get_prepared_by_name(self, doc) -> str | None:
+        person = doc.created_by
+        return f"{person.first_name} {person.last_name}".strip() or person.email if person else None
+
+    def get_attention(self, doc) -> str:
+        """The customer's main contact person, printed as "Attention to"."""
+        contacts = [c for c in doc.customer.contacts.all() if c.is_primary]
+        return contacts[0].name if contacts else ""
+
     invoice_number = serializers.CharField(source="invoice.number", read_only=True, default=None)
     frozen_warehouse_name = serializers.CharField(
         source="frozen_warehouse.name", read_only=True, default=None
@@ -285,6 +313,8 @@ class QuotationSerializer(SalesDocumentSerializer):
             "sent_at",
             "invoice",
             "invoice_number",
+            "prepared_by_name",
+            "attention",
             "lines",
             *AUDIT_FIELDS,
         ]

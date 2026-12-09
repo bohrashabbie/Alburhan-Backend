@@ -1,5 +1,7 @@
 from rest_framework import serializers
 
+from apps.core.autocode import AutoCodeMixin
+
 from .models import (
     Announcement,
     Attendance,
@@ -64,7 +66,10 @@ class DepartmentSerializer(serializers.ModelSerializer):
         extra_kwargs = {"is_active": {"default": True}}
 
 
-class LeaveTypeSerializer(serializers.ModelSerializer):
+class LeaveTypeSerializer(AutoCodeMixin, serializers.ModelSerializer):
+    code_style = "slug"
+    code_scope = "company"
+
     class Meta:
         model = LeaveType
         fields = [

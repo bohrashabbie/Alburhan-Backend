@@ -95,3 +95,24 @@ def clear_cache(user) -> None:
     for attr in ("_erp_grants", "_allowed_company_ids", "_allowed_branch_ids"):
         if hasattr(user, attr):
             delattr(user, attr)
+
+
+def is_company_admin(user, company_id: int) -> bool:
+    """The main administrator, or someone holding the Administrator role for the whole company
+    (not just one store). Used for the few things shop staff must never do, like deleting
+    invoices."""
+    if not user.is_active:
+        return False
+    if user.is_superuser:
+        return True
+    from .catalog import ADMIN_ROLE_CODE
+    from .models import UserRole
+
+    return UserRole.objects.filter(
+        user=user,
+        company_id=company_id,
+        branch__isnull=True,
+        is_active=True,
+        role__is_active=True,
+        role__code=ADMIN_ROLE_CODE,
+    ).exists()

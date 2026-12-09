@@ -7,6 +7,7 @@ currencies (AED, CNY, EGP, USD) are rounded with `round_money` before saving.
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.db import models
+from rest_framework import serializers
 
 MONEY_MAX_DIGITS = 18
 MONEY_DECIMAL_PLACES = 3
@@ -43,3 +44,18 @@ def round_money(amount: Decimal, decimal_places: int) -> Decimal:
     """Round half-up to the currency's minor unit (e.g. 3 for KWD, 2 for AED)."""
     quantum = Decimal(1).scaleb(-decimal_places)
     return Decimal(amount).quantize(quantum, rounding=ROUND_HALF_UP)
+
+
+class PercentSerializerField(serializers.DecimalField):
+    """A percent kept with six decimals but shown with two unless it needs more:
+    10 → "10.00", 21.505376 → "21.505376"."""
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("max_digits", 9)
+        kwargs.setdefault("decimal_places", 6)
+        super().__init__(**kwargs)
+
+    def to_representation(self, value):
+        text = super().to_representation(value)
+        whole, _, fraction = str(text).partition(".")
+        return f"{whole}.{fraction.rstrip('0').ljust(2, '0')}"

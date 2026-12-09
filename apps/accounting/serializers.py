@@ -3,6 +3,7 @@ from decimal import Decimal
 from django.db import transaction
 from rest_framework import serializers
 
+from apps.core.autocode import AutoCodeMixin
 from apps.organization.services import currency_decimals
 
 from .models import (
@@ -90,7 +91,10 @@ class AccountSerializer(serializers.ModelSerializer):
         return attrs
 
 
-class JournalSerializer(serializers.ModelSerializer):
+class JournalSerializer(AutoCodeMixin, serializers.ModelSerializer):
+    code_style = "short"
+    code_scope = "company"
+
     class Meta:
         model = Journal
         fields = [
@@ -339,7 +343,7 @@ class ReverseSerializer(serializers.Serializer):
     description = serializers.CharField(required=False, allow_blank=True, max_length=255)
 
 
-class ExpenseCategorySerializer(serializers.ModelSerializer):
+class ExpenseCategorySerializer(AutoCodeMixin, serializers.ModelSerializer):
     account_code = serializers.CharField(source="account.code", read_only=True)
     account_name = serializers.CharField(source="account.name", read_only=True)
 
