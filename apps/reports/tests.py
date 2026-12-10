@@ -286,3 +286,66 @@ def test_customer_group_discount_shows_on_the_customer(admin_api, kuwait, custom
         admin_api.delete(f"/api/v1/partners/customer-groups/{group.json()['id']}/").status_code
         == 400
     )
+
+
+def test_fast_and_slow_sellers_and_asking_a_showroom(
+    admin_api, kuwait, booked, downlight, warehouses, showroom1, make_role, make_user
+):
+    from django.core.cache import cache
+
+    from apps.users.models import Reminder
+
+    cache.clear()
+    idle = Product.objects.create(
+        sku="MS-OLD-1", name="Old lamp", category=downlight.category, uom=downlight.uom
+    )
+    move(
+        kuwait,
+        warehouses["kw_main"],
+        idle,
+        StockStatus.AVAILABLE,
+        Decimal(4),
+        on_date=timezone.localdate(),
+        move_type=StockMove.MoveType.ADJUSTMENT,
+        affects_cost=True,
+        unit_cost=Decimal("3"),
+    )
+    url = f"{REPORTS}product-movement/"
+    data = admin_api.get(url, {"company": kuwait.id, "days": 30}).json()
+    # 10 sold in 30 days and 10 in stock: 30 days of stock left, so nothing to reorder yet.
+    fast = data["fast"][0]
+    assert (fast["sku"], fast["sold"], fast["stock"], fast["days_left"]) == (
+        "MS-DL-10W",
+        "10",
+        "10",
+        30,
+    )
+    assert fast["status"] == "ok" and fast["trend"] == "up" and data["alerts"] == []
+    slow = data["slow"][0]
+    assert (slow["sku"], slow["stock"], slow["value"], slow["last_sold"]) == (
+        "MS-OLD-1",
+        "4",
+        "12.000",
+        None,
+    )
+    assert data["summary"] == {
+        "selling": 1,
+        "to_reorder": 0,
+        "not_selling": 1,
+        "not_selling_value": "12.000",
+    }
+    # Sold over 7 days the same stock lasts 7 days: under two weeks, so it must be reordered.
+    week = admin_api.get(url, {"company": kuwait.id, "days": 7}).json()
+    assert week["alerts"][0]["status"] == "low" and week["alerts"][0]["suggested"] == "33"
+
+    payload = {"product": downlight.id, "warehouse": warehouses["kw_main"].id, "quantity": 33}
+    nobody = admin_api.post(f"{url}?company={kuwait.id}", payload, format="json")
+    assert nobody.status_code == 400 and "warehouse" in nobody.json()["fields"]
+    keeper = make_user((make_role("keeper", "reports.dashboard.view"), kuwait, None))
+    told = admin_api.post(f"{url}?company={kuwait.id}", payload, format="json")
+    assert told.status_code == 200 and told.json() == {"told": 1}
+    note = Reminder.objects.get(recipient=keeper)
+    assert note.message.startswith("[Reorder] MS-DL-10W") and "33" in note.message
+    assert (
+        admin_api.get(url, {"company": kuwait.id, "days": 7}).json()["alerts"][0]["asked"] is True
+    )

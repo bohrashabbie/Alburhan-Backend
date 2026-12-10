@@ -2,10 +2,10 @@
 Everything is computed from posted documents and journal entries in the company currency."""
 
 from datetime import date, timedelta
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 from xml.sax.saxutils import escape
 
-from django.db.models import Count, DecimalField, ExpressionWrapper, F, Q, Sum
+from django.db.models import Count, DecimalField, ExpressionWrapper, F, Max, Q, Sum
 from django.db.models.functions import TruncMonth
 from django.utils import timezone
 
@@ -1244,3 +1244,208 @@ def sales_targets(company: Company, year: int, month: int) -> dict:
         "rows": rows,
         "unassigned": money(unassigned["amount"]) if unassigned else money(ZERO),
     }
+
+
+# --- Fast and slow selling products ---------------------------------------------------------------
+
+LOW_COVER_DAYS = 14  # a fast seller with less stock than this many days of sales needs reordering
+REORDER_FOR_DAYS = 30  # the suggested quantity covers this many days of sales
+REORDER_TAG = "[Reorder]"
+CLEARANCE_TAG = "[Slow stock]"
+
+
+def _quantity(value) -> str:
+    return f"{(value or ZERO).normalize():f}"
+
+
+def product_movement(
+    company: Company, days: int = 30, today: date | None = None, branch_ids=None, limit: int = 50
+) -> dict:
+    """What sells fast and what does not move.
+
+    Fast: the products sold most in the last `days` days, with the stock left, how many days it
+    lasts at that pace and how many to reorder. Slow: products in stock with no sale in that time,
+    the ones holding the most money first.
+    """
+    from apps.catalog.models import Product
+    from apps.inventory.models import StockBalance
+    from apps.users.models import Reminder
+
+    today = today or timezone.localdate()
+    money = _money(company)
+    start = today - timedelta(days=days - 1)
+    previous_start = start - timedelta(days=days)
+    invoices = Invoice.objects.filter(company=company, status__in=BOOKED_SALES)
+    if branch_ids:
+        invoices = invoices.filter(branch_id__in=branch_ids)
+    lines = InvoiceLine.objects.filter(invoice__in=invoices, product__product_type="stock")
+    line_base = ExpressionWrapper(
+        F("net_amount") * F("invoice__exchange_rate"), output_field=AMOUNT
+    )
+    sold = {
+        row["product_id"]: row
+        for row in lines.filter(invoice__date__gte=start, invoice__date__lte=today)
+        .values("product_id")
+        .annotate(quantity=Sum("quantity", default=ZERO), amount=Sum(line_base, default=ZERO))
+    }
+    before = dict(
+        lines.filter(invoice__date__gte=previous_start, invoice__date__lt=start)
+        .values("product_id")
+        .annotate(quantity=Sum("quantity", default=ZERO))
+        .values_list("product_id", "quantity")
+    )
+    last_sold = dict(
+        lines.values("product_id")
+        .annotate(last=Max("invoice__date"))
+        .values_list("product_id", "last")
+    )
+
+    stock: dict[int, Decimal] = {}
+    places: dict[int, list] = {}
+    for row in (
+        StockBalance.objects.filter(company=company, quantity__gt=0)
+        .exclude(status="in_transit")
+        .values("product_id", "warehouse_id", "warehouse__name", "warehouse__warehouse_type")
+        .annotate(quantity=Sum("quantity"))
+        .order_by("-quantity")
+    ):
+        stock[row["product_id"]] = stock.get(row["product_id"], ZERO) + row["quantity"]
+        places.setdefault(row["product_id"], []).append(
+            {
+                "warehouse": row["warehouse_id"],
+                "name": row["warehouse__name"],
+                "showroom": row["warehouse__warehouse_type"] == "showroom",
+                "quantity": _quantity(row["quantity"]),
+            }
+        )
+
+    asked = set()
+    for message in Reminder.objects.filter(
+        done_at__isnull=True, message__startswith="["
+    ).values_list("message", flat=True)[:2000]:
+        head = message.split("\n", 1)[0]
+        for tag in (REORDER_TAG, CLEARANCE_TAG):
+            if head.startswith(tag):
+                asked.add((tag, head[len(tag) :].strip().split(" · ", 1)[0]))
+
+    fast_ids = sorted(
+        (pk for pk, row in sold.items() if row["quantity"] > 0),
+        key=lambda pk: -sold[pk]["quantity"],
+    )
+    slow_candidates = [pk for pk in stock if pk not in sold or sold[pk]["quantity"] <= 0]
+    costs = {
+        row["product_id"]: (row["value"] / row["quantity"] if row["quantity"] else ZERO)
+        for row in ProductCost.objects.filter(company=company, quantity__gt=0).values(
+            "product_id", "quantity", "value"
+        )
+    }
+    slow_ids = sorted(slow_candidates, key=lambda pk: -(stock[pk] * costs.get(pk, ZERO)))
+    slow_value = sum((stock[pk] * costs.get(pk, ZERO) for pk in slow_candidates), ZERO)
+
+    def need(pk):
+        """(status, days left, suggested quantity) of a product that sells."""
+        per_day = sold[pk]["quantity"] / days
+        have = stock.get(pk, ZERO)
+        left = int(have / per_day) if per_day else None
+        suggested = max((per_day * REORDER_FOR_DAYS - have).to_integral_value(ROUND_CEILING), ZERO)
+        status = (
+            "out" if have <= 0 else "low" if left is not None and left < LOW_COVER_DAYS else "ok"
+        )
+        return status, left, suggested
+
+    needs = {pk: need(pk) for pk in fast_ids}
+    to_reorder = [pk for pk in fast_ids if needs[pk][0] != "ok"]
+    shown_fast, shown_slow = fast_ids[:limit], slow_ids[:limit]
+    alert_ids = to_reorder[:limit]
+    products = {
+        product.pk: product
+        for product in Product.objects.filter(
+            pk__in={*shown_fast, *shown_slow, *alert_ids}
+        ).select_related("brand")
+    }
+
+    def base(pk):
+        product = products[pk]
+        return {
+            "product": pk,
+            "sku": product.sku,
+            "name": product.name,
+            "brand": product.brand.name if product.brand_id else "",
+            "stock": _quantity(stock.get(pk)),
+            "places": places.get(pk, []),
+        }
+
+    def fast_row(pk):
+        status, left, suggested = needs[pk]
+        was = before.get(pk, ZERO)
+        now = sold[pk]["quantity"]
+        return {
+            **base(pk),
+            "sold": _quantity(now),
+            "amount": money(sold[pk]["amount"]),
+            "sold_before": _quantity(was),
+            "trend": "up" if now > was else "down" if now < was else "same",
+            "days_left": left,
+            "status": status,
+            "suggested": _quantity(suggested),
+            "asked": (REORDER_TAG, products[pk].sku) in asked,
+        }
+
+    def slow_row(pk):
+        last = last_sold.get(pk)
+        return {
+            **base(pk),
+            "value": money(stock[pk] * costs.get(pk, ZERO)),
+            "last_sold": last.isoformat() if last else None,
+            "days_idle": (today - last).days if last else None,
+            "asked": (CLEARANCE_TAG, products[pk].sku) in asked,
+        }
+
+    return {
+        "currency": company.currency_id,
+        "days": days,
+        "date_from": start.isoformat(),
+        "date_to": today.isoformat(),
+        "low_cover_days": LOW_COVER_DAYS,
+        "summary": {
+            "selling": len(fast_ids),
+            "to_reorder": len(to_reorder),
+            "not_selling": len(slow_candidates),
+            "not_selling_value": money(slow_value),
+        },
+        "fast": [fast_row(pk) for pk in shown_fast],
+        "alerts": [fast_row(pk) for pk in alert_ids],
+        "slow": [slow_row(pk) for pk in shown_slow],
+    }
+
+
+def ask_showroom(user, company: Company, product, warehouse, kind: str, quantity, note: str) -> int:
+    """Tell the staff of a showroom or store about a product: reorder a fast seller, or push a slow
+    one. It lands under their bell and stays until someone ticks it off. Returns how many people
+    were told."""
+    from apps.users.models import Reminder, User
+
+    people = User.objects.filter(
+        is_active=True, user_roles__is_active=True, user_roles__company=company
+    ).exclude(pk=user.pk)
+    staff = (
+        list(people.filter(user_roles__branch_id=warehouse.branch_id).distinct())
+        if warehouse.branch_id
+        else []
+    )
+    if not staff:  # nobody is tied to that branch: tell the people who cover the whole company
+        staff = list(people.filter(user_roles__branch__isnull=True).distinct())
+    if not staff:
+        return 0
+    if kind == "clearance":
+        head = f"{CLEARANCE_TAG} {product.sku} · {warehouse.name}"
+        body = f"{product.name} is not selling. Please display it better or offer a discount."
+    else:
+        head = f"{REORDER_TAG} {product.sku} · {warehouse.name}"
+        amount = f" Quantity to order: {_quantity(quantity)}." if quantity else ""
+        body = f"{product.name} is selling fast and stock is running low. Please reorder.{amount}"
+    message = "\n".join(part for part in (head, body, note.strip()) if part)
+    Reminder.objects.bulk_create(
+        [Reminder(sender=user, recipient=person, message=message) for person in staff]
+    )
+    return len(staff)

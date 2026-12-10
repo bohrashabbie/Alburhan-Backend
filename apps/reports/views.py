@@ -1,5 +1,7 @@
 from datetime import timedelta
+from decimal import Decimal, InvalidOperation
 
+from django.core.cache import cache
 from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_date
@@ -14,12 +16,14 @@ from apps.sales.models import Invoice
 
 from .services import (
     ageing,
+    ask_showroom,
     balance_sheet,
     best_sellers,
     customer_balances,
     customer_statement,
     dashboard,
     egypt_einvoice,
+    product_movement,
     profit_and_loss,
     sales_targets,
     trade_calendar,
@@ -218,6 +222,74 @@ class BestSellersView(ReportView):
         company = _company_for(request, "reports.dashboard.view")
         date_from, date_to = _range(request)
         return Response(best_sellers(company, date_from, date_to, _dashboard_scope(request)))
+
+
+class ProductMovementView(ReportView):
+    """Fast and slow selling products. A short answer (the bell, the dashboard) is kept for a few
+    minutes, so opening a page does not count the whole catalogue again."""
+
+    action_permissions = {"api": "reports.dashboard.view"}
+
+    @extend_schema(
+        parameters=[COMPANY, OpenApiParameter("days", int), OpenApiParameter("limit", int)]
+    )
+    def get(self, request):
+        company = _company_for(request, "reports.dashboard.view")
+        try:
+            days = min(max(int(request.query_params.get("days") or 30), 1), 365)
+            limit = min(max(int(request.query_params.get("limit") or 50), 1), 200)
+        except ValueError as exc:
+            raise ValidationError({"days": "Enter a number of days."}) from exc
+        scope = _dashboard_scope(request)
+        stamp = cache.get(f"movement-version:{company.pk}", 0)
+        key = f"movement:{company.pk}:{stamp}:{days}:{limit}:{sorted(scope) if scope else 'all'}"
+        data = cache.get(key) if limit <= 10 else None
+        if data is None:
+            data = product_movement(company, days, branch_ids=scope, limit=limit)
+            if limit <= 10:
+                cache.set(key, data, 300)
+        return Response(data)
+
+    @extend_schema(request=None, responses=None)
+    def post(self, request):
+        """Tell a showroom or store to reorder a fast seller or to push a slow one."""
+        from apps.catalog.models import Product
+        from apps.organization.models import Warehouse
+
+        company = _company_for(request, "reports.dashboard.view")
+        data = request.data
+        product = Product.objects.filter(pk=data.get("product") or 0).first()
+        warehouse = Warehouse.objects.filter(
+            pk=data.get("warehouse") or 0, company=company, is_active=True
+        ).first()
+        errors = {}
+        if product is None:
+            errors["product"] = "Choose a product."
+        if warehouse is None:
+            errors["warehouse"] = "Choose the showroom or store."
+        quantity = None
+        if data.get("quantity") not in (None, ""):
+            try:
+                quantity = Decimal(str(data["quantity"]))
+            except InvalidOperation:
+                quantity = Decimal("-1")
+            if quantity < 0:
+                errors["quantity"] = "Enter a quantity."
+        if errors:
+            raise ValidationError(errors)
+        kind = "clearance" if data.get("kind") == "clearance" else "reorder"
+        told = ask_showroom(
+            request.user, company, product, warehouse, kind, quantity, str(data.get("note") or "")
+        )
+        if not told:
+            raise ValidationError(
+                {
+                    "warehouse": "No other staff are set up for this place. Add users to its branch first."
+                }
+            )
+        stamp = f"movement-version:{company.pk}"
+        cache.set(stamp, cache.get(stamp, 0) + 1, None)
+        return Response({"told": told})
 
 
 class TradeCalendarView(ReportView):
