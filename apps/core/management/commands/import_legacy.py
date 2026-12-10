@@ -8,6 +8,10 @@ suppliers.json, stock.json). Safe to run again: what is already there is left al
     manage.py import_legacy <folder> --company KW --dry-run
     manage.py import_legacy <folder> --company KW
     manage.py import_legacy <folder> --company KW --stock      # opening stock, once
+    manage.py import_legacy <folder> --company KW --partners   # new customers and suppliers
+
+Since the catalogue was rebuilt from the product list (1 Dec 2026), products and stock are
+copied with copy_legacy, not with the first two commands above.
 """
 
 import html
@@ -68,6 +72,11 @@ class Command(BaseCommand):
         parser.add_argument(
             "--photos-from", default="", help="Where the old product photos are served from."
         )
+        parser.add_argument(
+            "--partners",
+            action="store_true",
+            help="Customers and suppliers only (new ones since the last run).",
+        )
 
     def load(self, name):
         path = self.folder / f"{name}.json"
@@ -97,6 +106,8 @@ class Command(BaseCommand):
                     self.documents()
                 elif options["stock"]:
                     self.stock(warehouses, options["date"])
+                elif options["partners"]:
+                    self.partners()
                 else:
                     self.catalog()
                     self.partners()

@@ -289,3 +289,13 @@ def test_opening_balances_and_tills(folder, kuwait):
         till.warehouse.name == "Hawally 1st branch"
         and till.walk_in_customer.name == "Walk-in customer"
     )
+
+
+def test_partners_only_adds_customers_without_touching_products(folder, kuwait):
+    call_command("import_legacy", str(folder), "--company", "KW", "--partners")
+
+    assert Customer.objects.filter(company=kuwait).count() > 0
+    assert not Product.objects.exists()
+    customers = Customer.objects.count()
+    call_command("import_legacy", str(folder), "--company", "KW", "--partners")
+    assert Customer.objects.count() == customers
