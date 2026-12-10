@@ -11,14 +11,18 @@ from pathlib import Path
 
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as SheetImage
+from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
+from openpyxl.drawing.xdr import XDRPositiveSize2D
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.utils.units import pixels_to_EMU
 from PIL import Image
 
 from apps.catalog.services import spec_text
 from apps.core.words import amount_in_words
 
-LETTERHEAD = Path(__file__).parent / "assets" / "letterhead.jpg"
+LETTERHEAD = Path(__file__).parent / "assets" / "letterhead.png"
+LOGO_WIDTH_PX = 520
 HEADER_FILL = PatternFill("solid", fgColor="CFDCEC")
 GROUP_FILL = PatternFill("solid", fgColor="F2F2F2")
 RED = "C00000"
@@ -44,6 +48,28 @@ WIDTHS = {
     "N": 7,
     "O": 7,
 }
+
+
+def _column_px(width: float) -> int:
+    """Excel's on-screen width of a column, in pixels, for a width in characters."""
+    return int(width * 7 + 5)
+
+
+def _centre_on_first_row(sheet, picture) -> None:
+    """Anchor the letterhead in the middle of row 1, across columns A..O."""
+    offset = (sum(_column_px(w) for w in WIDTHS.values()) - picture.width) // 2
+    column = 0
+    for width in WIDTHS.values():
+        if offset < _column_px(width):
+            break
+        offset -= _column_px(width)
+        column += 1
+    marker = AnchorMarker(col=column, colOff=pixels_to_EMU(offset), row=0, rowOff=pixels_to_EMU(4))
+    size = XDRPositiveSize2D(pixels_to_EMU(picture.width), pixels_to_EMU(picture.height))
+    picture.anchor = OneCellAnchor(_from=marker, ext=size)
+    sheet.add_image(picture)
+
+
 TERMS = [
     ("Delivery", "7-14 Working days after confirmation of order."),
     ("Payment", "100%  Advance"),
@@ -129,10 +155,10 @@ def build_quotation_xlsx(quotation) -> bytes:
         logo = BytesIO(LETTERHEAD.read_bytes())
     if logo is not None:
         picture = SheetImage(logo)
-        scale = 900 / picture.width
-        picture.width, picture.height = 900, int(picture.height * scale)
-        sheet.add_image(picture, "A1")
-        sheet.row_dimensions[1].height = picture.height * 0.75
+        scale = LOGO_WIDTH_PX / picture.width
+        picture.width, picture.height = LOGO_WIDTH_PX, int(picture.height * scale)
+        _centre_on_first_row(sheet, picture)
+        sheet.row_dimensions[1].height = picture.height * 0.75 + 8
     merge("A2:O2", "QUOTATION", font=Font(bold=True, size=16), align="center")
     sheet.row_dimensions[2].height = 26
 

@@ -16,9 +16,15 @@ def admin_api(api, make_user):
 
 
 def test_customer_codes_are_automatic_per_company(admin_api, kuwait, uae):
-    first = admin_api.post(CUSTOMERS, {"company": kuwait.id, "name": "Ahmad"}).json()
-    second = admin_api.post(CUSTOMERS, {"company": kuwait.id, "name": "Sara"}).json()
-    other = admin_api.post(CUSTOMERS, {"company": uae.id, "name": "Omar"}).json()
+    first = admin_api.post(
+        CUSTOMERS, {"company": kuwait.id, "name": "Ahmad", "mobile": "+965 5555 0101"}
+    ).json()
+    second = admin_api.post(
+        CUSTOMERS, {"company": kuwait.id, "name": "Sara", "mobile": "+965 5555 0101"}
+    ).json()
+    other = admin_api.post(
+        CUSTOMERS, {"company": uae.id, "name": "Omar", "mobile": "+965 5555 0101"}
+    ).json()
     assert (first["code"], second["code"], other["code"]) == (
         "KW-CUS-00001",
         "KW-CUS-00002",
@@ -27,9 +33,15 @@ def test_customer_codes_are_automatic_per_company(admin_api, kuwait, uae):
 
 
 def test_manual_code_must_be_unique_in_company(admin_api, kuwait, uae):
-    admin_api.post(CUSTOMERS, {"company": kuwait.id, "name": "A", "code": "vip-1"})
-    clash = admin_api.post(CUSTOMERS, {"company": kuwait.id, "name": "B", "code": "VIP-1"})
-    elsewhere = admin_api.post(CUSTOMERS, {"company": uae.id, "name": "C", "code": "VIP-1"})
+    admin_api.post(
+        CUSTOMERS, {"company": kuwait.id, "name": "A", "mobile": "+965 5555 0101", "code": "vip-1"}
+    )
+    clash = admin_api.post(
+        CUSTOMERS, {"company": kuwait.id, "name": "B", "mobile": "+965 5555 0101", "code": "VIP-1"}
+    )
+    elsewhere = admin_api.post(
+        CUSTOMERS, {"company": uae.id, "name": "C", "mobile": "+965 5555 0101", "code": "VIP-1"}
+    )
     assert clash.status_code == 400
     assert "code" in clash.json()["fields"]
     assert elsewhere.status_code == 201
@@ -41,6 +53,7 @@ def test_contacts_saved_and_replaced(admin_api, kuwait):
         {
             "company": kuwait.id,
             "name": "Gulf Contracting",
+            "mobile": "+965 5555 0102",
             "customer_type": "contractor",
             "contacts": [
                 {"name": "Khalid", "job_title": "Site engineer", "is_primary": True},
@@ -75,20 +88,26 @@ def test_only_one_primary_contact(admin_api, kuwait):
 def test_customer_price_list_must_be_same_company(admin_api, kuwait, uae):
     uae_list = PriceList.objects.create(company=uae, code="ae", name="AE", currency_id="AED")
     response = admin_api.post(
-        CUSTOMERS, {"company": kuwait.id, "name": "X", "price_list": uae_list.id}
+        CUSTOMERS,
+        {"company": kuwait.id, "name": "X", "mobile": "+965 5555 0101", "price_list": uae_list.id},
     )
     assert response.status_code == 400
     assert "price_list" in response.json()["fields"]
 
 
 def test_negative_credit_limit_rejected(admin_api, kuwait):
-    response = admin_api.post(CUSTOMERS, {"company": kuwait.id, "name": "X", "credit_limit": "-1"})
+    response = admin_api.post(
+        CUSTOMERS,
+        {"company": kuwait.id, "name": "X", "mobile": "+965 5555 0101", "credit_limit": "-1"},
+    )
     assert response.status_code == 400
     assert "credit_limit" in response.json()["fields"]
 
 
 def test_customer_cannot_move_company(admin_api, kuwait, uae):
-    created = admin_api.post(CUSTOMERS, {"company": kuwait.id, "name": "X"}).json()
+    created = admin_api.post(
+        CUSTOMERS, {"company": kuwait.id, "name": "X", "mobile": "+965 5555 0101"}
+    ).json()
     response = admin_api.patch(f"{CUSTOMERS}{created['id']}/", {"company": uae.id})
     assert response.status_code == 400
 
@@ -114,8 +133,12 @@ def test_branch_salesperson_can_add_customers(api, make_role, make_user, kuwait,
     seller = make_role("seller", "partners.customer.view", "partners.customer.create")
     api.force_authenticate(make_user((seller, kuwait, showroom1)))
 
-    mine = api.post(CUSTOMERS, {"company": kuwait.id, "name": "Walk-in buyer"})
-    other_company = api.post(CUSTOMERS, {"company": uae.id, "name": "Not mine"})
+    mine = api.post(
+        CUSTOMERS, {"company": kuwait.id, "name": "Walk-in buyer", "mobile": "+965 5555 0101"}
+    )
+    other_company = api.post(
+        CUSTOMERS, {"company": uae.id, "name": "Not mine", "mobile": "+965 5555 0101"}
+    )
 
     assert mine.status_code == 201
     assert other_company.status_code == 403
@@ -175,3 +198,21 @@ def test_customer_found_by_phone_however_typed(api, make_user, kuwait):
         assert [row["name"] for row in rows] == ["Ahmad"], typed
     assert api.get(url, {"company": kuwait.id, "search": "5555"}).json()["results"] == []
     assert api.get(url, {"company": kuwait.id, "search": "ahm"}).json()["count"] == 1
+
+
+def test_customer_needs_a_phone_number(admin_api, kuwait):
+    missing = admin_api.post(CUSTOMERS, {"company": kuwait.id, "name": "No phone"})
+    assert missing.status_code == 400
+    assert "mobile" in missing.json()["fields"]
+    landline_only = admin_api.post(
+        CUSTOMERS, {"company": kuwait.id, "name": "Office", "phone": "2222 3333"}
+    )
+    assert landline_only.status_code == 201
+
+
+def test_older_customer_without_phone_can_still_be_switched_off(admin_api, kuwait):
+    old = Customer.objects.create(company=kuwait, code="OLD-1", name="Old record")
+    switched_off = admin_api.patch(f"{CUSTOMERS}{old.pk}/", {"is_active": False})
+    assert switched_off.status_code == 200
+    emptied = admin_api.patch(f"{CUSTOMERS}{old.pk}/", {"mobile": ""})
+    assert emptied.status_code == 400

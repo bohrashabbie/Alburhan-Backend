@@ -117,6 +117,13 @@ class CustomerSerializer(PartnerSerializer):
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        # Every customer needs a phone number. A partial update that doesn't touch the numbers
+        # (switching a customer off, say) still goes through for older customers without one.
+        touches_phone = not self.partial or "mobile" in attrs or "phone" in attrs
+        mobile = (attrs.get("mobile", getattr(self.instance, "mobile", "")) or "").strip()
+        phone = (attrs.get("phone", getattr(self.instance, "phone", "")) or "").strip()
+        if touches_phone and not (mobile or phone):
+            raise serializers.ValidationError({"mobile": "Enter the customer's phone number."})
         company = attrs.get("company", getattr(self.instance, "company", None))
         price_list = attrs.get("price_list", getattr(self.instance, "price_list", None))
         if price_list and price_list.company_id != company.pk:
