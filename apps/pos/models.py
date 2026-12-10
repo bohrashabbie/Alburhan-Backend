@@ -169,13 +169,17 @@ class Sale(CompanyScopedModel):
             "quantity, delivery}]. Not printed on the receipt; the back office sees it."
         ),
     )
-    shipping = MoneyField(default=0, help_text=_("Delivery charge added to the bill."))
-    is_sample = models.BooleanField(
-        default=False, help_text=_("Sample invoice: unit prices kept, grand total zero.")
+    shipping = MoneyField(
+        default=0, db_default=0, help_text=_("Delivery charge added to the bill.")
     )
-    sale_note = models.TextField(blank=True, help_text=_("Printed on the receipt."))
-    staff_note = models.TextField(blank=True, help_text=_("Printed on the receipt."))
-    payment_note = models.TextField(blank=True)
+    is_sample = models.BooleanField(
+        default=False,
+        db_default=False,
+        help_text=_("Sample invoice: unit prices kept, grand total zero."),
+    )
+    sale_note = models.TextField(blank=True, db_default="", help_text=_("Printed on the receipt."))
+    staff_note = models.TextField(blank=True, db_default="", help_text=_("Printed on the receipt."))
+    payment_note = models.TextField(blank=True, db_default="")
 
     class Meta:
         ordering = ["-created_at", "-id"]
