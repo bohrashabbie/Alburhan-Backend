@@ -624,7 +624,9 @@ def slow_moving(company, days: int, today: date | None = None) -> list[dict]:
 
 
 @transaction.atomic
-def register_manual_product(user, data: dict) -> tuple[Product, StockAdjustment | None]:
+def register_manual_product(
+    user, data: dict, source: str = "a transfer"
+) -> tuple[Product, StockAdjustment | None]:
     """Put a product that isn't in the catalogue yet into the catalogue, and book the quantity
     in hand into the sending store, so it can go on a transfer straight away."""
     warehouse = data["warehouse"]
@@ -644,7 +646,7 @@ def register_manual_product(user, data: dict) -> tuple[Product, StockAdjustment 
         name_ar=(data.get("name_ar") or "").strip(),
         category=data["category"],
         uom=data["uom"],
-        notes=f"Added from a transfer at {warehouse.name}.",
+        notes=f"Added from {source} at {warehouse.name}.",
         created_by=user,
         updated_by=user,
     )

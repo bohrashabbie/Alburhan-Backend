@@ -3,7 +3,10 @@ from decimal import Decimal
 from django.db import transaction
 from rest_framework import serializers
 
+from apps.accounting.models import Journal
 from apps.catalog.models import Product
+from apps.organization.models import Warehouse
+from apps.partners.models import Supplier
 
 from .models import (
     GoodsReceipt,
@@ -580,3 +583,42 @@ class PurchaseReturnSerializer(PurchaseDocumentSerializer):
                     {"lines": f"Line {number}: only stock items can be returned."}
                 )
         return attrs
+
+
+class QuickPurchaseLineSerializer(serializers.Serializer):
+    product = serializers.PrimaryKeyRelatedField(queryset=Product.objects.select_related("uom"))
+    quantity = serializers.DecimalField(max_digits=18, decimal_places=4)
+    unit_cost = serializers.DecimalField(max_digits=18, decimal_places=3)
+    discount = serializers.DecimalField(
+        max_digits=18,
+        decimal_places=3,
+        required=False,
+        default=ZERO,
+        help_text="Money off the line.",
+    )
+
+
+class QuickPurchaseSerializer(serializers.Serializer):
+    """A whole purchase from one screen: order, goods receipt and bill in one go."""
+
+    date = serializers.DateField()
+    warehouse = serializers.PrimaryKeyRelatedField(
+        queryset=Warehouse.objects.select_related("company", "branch").filter(is_active=True)
+    )
+    supplier = serializers.PrimaryKeyRelatedField(queryset=Supplier.objects.all())
+    status = serializers.ChoiceField(choices=["received", "ordered"], default="received")
+    reference = serializers.CharField(max_length=100, allow_blank=True, required=False, default="")
+    notes = serializers.CharField(allow_blank=True, required=False, default="")
+    lines = QuickPurchaseLineSerializer(many=True)
+    discount = serializers.DecimalField(
+        max_digits=18, decimal_places=3, required=False, default=ZERO
+    )
+    shipping = serializers.DecimalField(
+        max_digits=18, decimal_places=3, required=False, default=ZERO
+    )
+    paid_amount = serializers.DecimalField(
+        max_digits=18, decimal_places=3, required=False, default=ZERO
+    )
+    paid_from = serializers.PrimaryKeyRelatedField(
+        queryset=Journal.objects.all(), required=False, allow_null=True, default=None
+    )

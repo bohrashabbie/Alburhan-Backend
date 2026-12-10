@@ -321,6 +321,7 @@ class Receipt(CompanyScopedModel):
         CARD = "card", _("Card")
         BANK = "bank_transfer", _("Bank transfer")
         CHEQUE = "cheque", _("Cheque")
+        LINK = "link", _("Payment link")
         GIFT = "gift_card", _("Gift card")
 
     class Status(models.TextChoices):

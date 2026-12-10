@@ -210,7 +210,16 @@ class CartSerializer(serializers.Serializer):
     reference = serializers.CharField(allow_blank=True, required=False, default="", max_length=100)
     coupon = serializers.CharField(allow_blank=True, required=False, default="", max_length=40)
     lines = CartLineSerializer(many=True)
-    payments = CartPaymentSerializer(many=True)
+    payments = CartPaymentSerializer(many=True, required=False, default=list)
+    shipping = serializers.DecimalField(
+        max_digits=18, decimal_places=3, required=False, default=Decimal(0)
+    )
+    sample = serializers.BooleanField(
+        required=False, default=False, help_text="Sample invoice: prices kept, total zero."
+    )
+    sale_note = serializers.CharField(allow_blank=True, required=False, default="")
+    staff_note = serializers.CharField(allow_blank=True, required=False, default="")
+    payment_note = serializers.CharField(allow_blank=True, required=False, default="")
 
 
 class VoidSerializer(serializers.Serializer):
@@ -311,6 +320,11 @@ class SaleSerializer(serializers.ModelSerializer):
             "lines",
             "payments",
             "stock_sources",
+            "shipping",
+            "is_sample",
+            "sale_note",
+            "staff_note",
+            "payment_note",
             "created_at",
         ]
         read_only_fields = fields

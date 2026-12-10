@@ -10,11 +10,18 @@ from django.utils import timezone
 
 from apps.access.services import companies_with
 from apps.accounting.services import LineSpec, PostingError, create_and_post
-from apps.catalog.models import PriceList, PriceListItem, Product, ProductCategory
+from apps.catalog.models import (
+    Brand,
+    PriceList,
+    PriceListItem,
+    Product,
+    ProductCategory,
+    UnitOfMeasure,
+)
 from apps.catalog.services import active_price_list_q, get_unit_price
 from apps.core.fields import round_money
 from apps.core.images import image_url
-from apps.inventory.models import Reservation, StockBalance, StockStatus
+from apps.inventory.models import Reservation, StockBalance, StockMove, StockStatus
 from apps.organization.models import Warehouse
 from apps.organization.services import currency_decimals, next_document_number
 from apps.sales.models import (
@@ -79,7 +86,12 @@ def price_list_for(register: Register, on_date: date) -> PriceList | None:
 
 
 def register_catalog(
-    register: Register, search: str = "", category_id: int | None = None, limit: int = 60
+    register: Register,
+    search: str = "",
+    category_id: int | None = None,
+    limit: int = 60,
+    brand_id: int | None = None,
+    featured: bool = False,
 ) -> dict:
     """Products the register can sell (those with a price), with the price and free stock in
     the register's warehouse. Barcode matches exactly; SKU / name match partly."""
@@ -92,6 +104,7 @@ def register_catalog(
             "currency": register.company.currency_id,
             "tax_rate": str(_settings(register.company).default_tax_rate),
             "categories": [],
+            "brands": [],
             "products": [],
         }
 
@@ -100,6 +113,11 @@ def register_catalog(
     categories = [
         {"id": c.pk, "name": c.name, "name_ar": c.name_ar, "image": image_url(c, "image")}
         for c in ProductCategory.objects.filter(pk__in=category_ids).order_by("name")
+    ]
+    brand_ids = set(priced.values_list("product__brand_id", flat=True).distinct()) - {None}
+    brands = [
+        {"id": b.pk, "name": b.name, "name_ar": b.name_ar}
+        for b in Brand.objects.filter(pk__in=brand_ids).order_by("name")
     ]
 
     items = priced.select_related("product", "product__uom", "product__category")
@@ -114,6 +132,10 @@ def register_catalog(
         )
     if category_id:
         items = items.filter(product__category_id=category_id)
+    if brand_id:
+        items = items.filter(product__brand_id=brand_id)
+    if featured:
+        items = items.filter(product__is_featured=True)
 
     # The base price is the row with the lowest minimum quantity.
     chosen: dict[int, PriceListItem] = {}
@@ -158,6 +180,7 @@ def register_catalog(
                 "allow_decimal": product.uom.allow_decimal,
                 "product_type": product.product_type,
                 "category": product.category_id,
+                "brand": product.brand_id,
                 "image": image_url(product, "image"),
                 "price": _money(item.unit_price, decimals),
                 "stock": _qty(max(free, ZERO)) if is_stock else None,
@@ -169,6 +192,7 @@ def register_catalog(
         # The till shows VAT as it rings up; cashiers can't read Sales settings themselves.
         "tax_rate": str(_settings(register.company).default_tax_rate),
         "categories": categories,
+        "brands": brands,
         "products": products,
     }
 
@@ -329,39 +353,116 @@ def _line_sources(company, register, product, quantity, line) -> list[tuple[Ware
 def stock_by_store(register: Register, product: Product) -> list[dict]:
     """Free stock of one product in every active store of the company, the till's own first,
     for taking a large order from several stores."""
+    return stock_by_store_many(register, [product.pk])[product.pk]
+
+
+def stock_by_store_many(register: Register, product_ids: list[int]) -> dict[int, list[dict]]:
+    """Free stock of each product in every active store of the company, the till's own first:
+    what the cashier chooses from when finalising a sale."""
     warehouses = list(
         Warehouse.objects.filter(company=register.company_id, is_active=True)
         .exclude(warehouse_type=Warehouse.WarehouseType.TRANSIT)
         .select_related("branch")
     )
     ids = [w.pk for w in warehouses]
-    on_hand = dict(
-        StockBalance.objects.filter(
-            warehouse_id__in=ids, product=product, status=StockStatus.AVAILABLE
-        ).values_list("warehouse_id", "quantity")
-    )
-    reserved = dict(
-        Reservation.objects.filter(
-            warehouse_id__in=ids, product=product, status=Reservation.Status.ACTIVE
+    on_hand = {
+        (warehouse, product): quantity
+        for warehouse, product, quantity in StockBalance.objects.filter(
+            warehouse_id__in=ids, product_id__in=product_ids, status=StockStatus.AVAILABLE
+        ).values_list("warehouse_id", "product_id", "quantity")
+    }
+    reserved = {
+        (row["warehouse_id"], row["product_id"]): row["total"]
+        for row in Reservation.objects.filter(
+            warehouse_id__in=ids, product_id__in=product_ids, status=Reservation.Status.ACTIVE
         )
-        .values("warehouse_id")
+        .values("warehouse_id", "product_id")
         .annotate(total=Sum("quantity"))
-        .values_list("warehouse_id", "total")
+    }
+    result: dict[int, list[dict]] = {}
+    for product_id in product_ids:
+        rows = [
+            {
+                "warehouse": w.pk,
+                "code": w.code,
+                "name": w.name,
+                "name_ar": w.name_ar,
+                "branch_name": w.branch.name if w.branch_id else None,
+                "is_register_store": w.pk == register.warehouse_id,
+                "free": _qty(
+                    max(
+                        on_hand.get((w.pk, product_id), ZERO)
+                        - reserved.get((w.pk, product_id), ZERO),
+                        ZERO,
+                    )
+                ),
+            }
+            for w in warehouses
+        ]
+        rows.sort(
+            key=lambda row: (not row["is_register_store"], -Decimal(row["free"]), row["name"])
+        )
+        result[product_id] = rows
+    return result
+
+
+SHIPPING_SKU = "SHIPPING"
+
+
+def shipping_product(user) -> Product:
+    """The non-stock product a till's delivery charge is sold as (it books to sales)."""
+    product = Product.objects.filter(sku=SHIPPING_SKU).first()
+    if product is not None:
+        return product
+    category, _ = ProductCategory.objects.get_or_create(
+        code="services",
+        defaults={"name": "Services", "group": ProductCategory.Group.SERVICE},
     )
-    rows = [
-        {
-            "warehouse": w.pk,
-            "code": w.code,
-            "name": w.name,
-            "name_ar": w.name_ar,
-            "branch_name": w.branch.name if w.branch_id else None,
-            "is_register_store": w.pk == register.warehouse_id,
-            "free": _qty(max(on_hand.get(w.pk, ZERO) - reserved.get(w.pk, ZERO), ZERO)),
-        }
-        for w in warehouses
-    ]
-    rows.sort(key=lambda row: (not row["is_register_store"], -Decimal(row["free"]), row["name"]))
-    return rows
+    uom = (
+        UnitOfMeasure.objects.filter(code="PCS").first()
+        or UnitOfMeasure.objects.order_by("pk").first()
+    )
+    return Product.objects.create(
+        sku=SHIPPING_SKU,
+        name="Shipping",
+        name_ar="الشحن",
+        category=category,
+        uom=uom,
+        product_type=Product.ProductType.NON_STOCK,
+        notes="Delivery charge added at the till.",
+        created_by=user,
+        updated_by=user,
+    )
+
+
+def today_summary(register: Register) -> dict:
+    """Today's completed sales on this register's store: count, total and profit (sales before
+    VAT less the cost of the goods that left the stores)."""
+    today = timezone.localdate()
+    sales = Sale.objects.filter(
+        company=register.company_id,
+        shift__register=register,
+        date=today,
+        status=Sale.Status.COMPLETED,
+    )
+    totals = sales.aggregate(subtotal=Sum("subtotal"), total=Sum("total"))
+    deliveries = DeliveryNote.objects.filter(invoice__pos_sale__in=sales).values_list(
+        "pk", flat=True
+    )
+    cost = (
+        StockMove.objects.filter(
+            source_type=DeliveryNote._meta.label_lower, source_id__in=list(deliveries)
+        ).aggregate(value=Sum("value"))["value"]
+        or ZERO
+    )
+    decimals = currency_decimals(register.company.currency_id)
+    subtotal = totals["subtotal"] or ZERO
+    return {
+        "date": today.isoformat(),
+        "sales_count": sales.count(),
+        "sales_total": _money(totals["total"] or ZERO, decimals),
+        "profit": _money(subtotal + cost, decimals),  # issue moves are negative
+    }
 
 
 def _max_discount(company, user) -> Decimal:
@@ -370,9 +471,12 @@ def _max_discount(company, user) -> Decimal:
     return _settings(company).max_line_discount_percent
 
 
-def _check_payments(payments: list[dict], total: Decimal) -> tuple[Decimal, Decimal]:
-    """Returns (cash kept, change). Card/KNET can't be more than the bill; cash can (change)."""
-    if not payments:
+def _check_payments(
+    payments: list[dict], total: Decimal, allow_due: bool = False
+) -> tuple[Decimal, Decimal]:
+    """Returns (cash kept, change). Card/KNET can't be more than the bill; cash can (change).
+    A named customer may pay part (or none) and owe the rest on the invoice."""
+    if not payments and total > 0 and not allow_due:
         raise PosError("Add a payment.", "payments")
     for payment in payments:
         if payment["amount"] <= 0:
@@ -383,9 +487,12 @@ def _check_payments(payments: list[dict], total: Decimal) -> tuple[Decimal, Deci
         raise PosError(
             "KNET, card and gift card payments can't be more than the total.", "payments"
         )
-    if paid < total:
-        raise PosError(f"Payment is short by {total - paid}.", "payments")
-    change = paid - total
+    if paid < total and not allow_due:
+        raise PosError(
+            f"Payment is short by {total - paid}. Choose the customer to leave the rest due.",
+            "payments",
+        )
+    change = max(paid - total, ZERO)
     cash = paid - non_cash
     return cash - change, change
 
@@ -399,6 +506,11 @@ def make_sale(
     customer=None,
     reference: str = "",
     coupon: str = "",
+    shipping: Decimal = ZERO,
+    sample: bool = False,
+    sale_note: str = "",
+    staff_note: str = "",
+    payment_note: str = "",
 ) -> Sale:
     """Ring up a sale. `lines`: [{product, quantity, discount_percent}], priced from the
     register's price list. `payments`: [{method, amount, reference}], cash may exceed the bill."""
@@ -439,6 +551,14 @@ def make_sale(
 
     tax_rate = _settings(company).default_tax_rate
     max_discount = _max_discount(company, user)
+    if sample and not (
+        user.is_superuser or company.pk in companies_with(user, "sales.discount.approve")
+    ):
+        raise PosError("Only a manager can give a sample invoice.", "sample")
+    if shipping < 0:
+        raise PosError("Shipping can't be negative.", "shipping")
+    if sample:
+        shipping = ZERO  # a sample invoice totals zero
     coupon_row = usable_coupon(company, coupon, today, lock=True) if coupon.strip() else None
     if coupon_row is not None:
         # Approved when the coupon was made: it lifts the cashier's ceiling and every line gets
@@ -459,7 +579,7 @@ def make_sale(
         exchange_rate=Decimal(1),
         warehouse=register.warehouse,
         reference=reference,
-        notes=f"POS {register.code} · {shift.number}",
+        notes=f"POS {register.code} · {shift.number}" + (" · Sample invoice" if sample else ""),
         created_by=user,
         updated_by=user,
     )
@@ -479,7 +599,10 @@ def make_sale(
         price = get_unit_price(price_list, product, quantity, today)
         if price is None:
             raise PosError(f"{product.sku} has no price in {price_list.name}.", "lines")
-        amount_off = line.get("discount_amount") or ZERO
+        amount_off = ZERO if sample else line.get("discount_amount") or ZERO
+        if sample:
+            # Sample invoice: the unit price stays on the invoice, the whole line is given free.
+            discount = Decimal(100)
         if amount_off:
             # A discount typed as money: turned into the percent that gives exactly that amount.
             gross = round_money(quantity * price, decimals)
@@ -506,13 +629,28 @@ def make_sale(
                 sequence=index,
             )
         )
+    if shipping > 0:
+        invoice_lines.append(
+            InvoiceLine(
+                invoice=invoice,
+                product=shipping_product(user),
+                description="Shipping",
+                quantity=Decimal(1),
+                unit_price=shipping,
+                discount_percent=ZERO,
+                tax_rate=tax_rate,
+                sequence=len(invoice_lines),
+            )
+        )
+        line_sources.append([])
     recompute(invoice, invoice_lines)
     InvoiceLine.objects.bulk_create(invoice_lines)
     invoice.save(update_fields=["subtotal", "tax_total", "total"])
-    cash_kept, change = _check_payments(payments, invoice.total)
+    allow_due = customer.pk != register.walk_in_customer_id
+    cash_kept, change = _check_payments(payments, invoice.total, allow_due=allow_due)
 
     try:
-        invoice = post_invoice(invoice, user)
+        invoice = post_invoice(invoice, user, allow_zero=sample)
         # One delivery note per store the goods come from; the till's own store first.
         by_warehouse: dict[int, tuple[Warehouse, list[tuple[InvoiceLine, Decimal]]]] = {}
         for ln, sources in zip(invoice.lines.select_related("product"), line_sources, strict=True):
@@ -571,6 +709,11 @@ def make_sale(
             change_given=change,
             coupon_code=coupon_row.code if coupon_row else "",
             stock_sources=stock_sources,
+            shipping=shipping,
+            is_sample=sample,
+            sale_note=sale_note.strip(),
+            staff_note=staff_note.strip(),
+            payment_note=payment_note.strip(),
             created_by=user,
             updated_by=user,
         )
@@ -614,7 +757,9 @@ def make_sale(
                 currency_id=company.currency_id,
                 exchange_rate=Decimal(1),
                 amount=amount,
-                notes=f"POS sale {invoice.number}",
+                notes=" · ".join(
+                    filter(None, [f"POS sale {invoice.number}", payment_note.strip()])
+                ),
                 created_by=user,
                 updated_by=user,
             )

@@ -34,6 +34,7 @@ from .services import (
     post_purchase_return,
     post_supplier_invoice,
     post_supplier_payment,
+    quick_purchase,
     receivable_lines,
     send_order,
     supplier_balance,
@@ -93,6 +94,7 @@ class PurchaseOrderViewSet(PurchaseDocumentViewSet):
         "close": "purchasing.order.update",
         "receivable": "purchasing.receipt.create",
         "billable": "purchasing.invoice.create",
+        "quick": "purchasing.order.create",
     }
     branch_lookup = "branch"
     branch_field = "branch"
@@ -123,6 +125,40 @@ class PurchaseOrderViewSet(PurchaseDocumentViewSet):
         except PurchaseError as exc:
             _raise(exc)
         return Response(self._fresh(pk))
+
+    @extend_schema(request=serializers.QuickPurchaseSerializer)
+    @action(detail=False, methods=["post"])
+    def quick(self, request):
+        """A purchase from one screen: the order is made and sent and, when the goods are here,
+        received into the warehouse and billed in the same step (optionally paid)."""
+        data = serializers.QuickPurchaseSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        purchase = data.validated_data
+        warehouse = purchase["warehouse"]
+        user = request.user
+
+        def allowed(code):
+            # Purchasing is company-level; a branch buyer may buy into their own branch's store.
+            return user.has_erp_permission(code, warehouse.company_id, None) or (
+                warehouse.branch_id is not None
+                and user.has_erp_permission(code, warehouse.company_id, warehouse.branch_id)
+            )
+
+        if not allowed("purchasing.order.create"):
+            raise PermissionDenied("You can't buy for that warehouse.")
+        if (purchase.get("paid_amount") or 0) > 0 and not allowed("purchasing.payment.create"):
+            raise PermissionDenied("You can't record supplier payments.")
+        try:
+            result = quick_purchase(user, purchase)
+        except PurchaseError as exc:
+            _raise(exc)
+        body = dict(self._fresh(result["order"].pk))
+        for key in ("receipt", "bill", "payment"):
+            body[f"{key}_number"] = result[key].number if result[key] else None
+        bill = result["bill"]
+        body["bill_total"] = str(bill.total) if bill else None
+        body["bill_due"] = str(bill.amount_due) if bill else None
+        return Response(body, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["get"])
     def receivable(self, request, pk=None):

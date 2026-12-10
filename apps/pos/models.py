@@ -169,6 +169,13 @@ class Sale(CompanyScopedModel):
             "quantity, delivery}]. Not printed on the receipt; the back office sees it."
         ),
     )
+    shipping = MoneyField(default=0, help_text=_("Delivery charge added to the bill."))
+    is_sample = models.BooleanField(
+        default=False, help_text=_("Sample invoice: unit prices kept, grand total zero.")
+    )
+    sale_note = models.TextField(blank=True, help_text=_("Printed on the receipt."))
+    staff_note = models.TextField(blank=True, help_text=_("Printed on the receipt."))
+    payment_note = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-created_at", "-id"]
@@ -183,6 +190,7 @@ class SalePayment(models.Model):
         CASH = "cash", _("Cash")
         KNET = "knet", _("KNET")
         CARD = "card", _("Card")
+        LINK = "link", _("Link")
         GIFT = "gift_card", _("Gift card")
 
     sale = models.ForeignKey(Sale, on_delete=models.CASCADE, related_name="payments")

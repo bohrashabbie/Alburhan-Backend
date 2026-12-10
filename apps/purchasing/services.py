@@ -18,9 +18,11 @@ from apps.organization.services import currency_decimals, next_document_number
 from .models import (
     GoodsReceipt,
     GoodsReceiptLine,
+    PaymentAllocation,
     PurchaseOrder,
     PurchaseOrderLine,
     SupplierInvoice,
+    SupplierInvoiceLine,
     SupplierPayment,
 )
 
@@ -770,3 +772,208 @@ def post_purchase_return(document, user=None):
     document.updated_by = user
     document.save()
     return document
+
+
+# --- One-screen purchase --------------------------------------------------------------------------
+
+
+def _discounted_lines(lines: list[dict], order_discount: Decimal, decimals: int) -> list[dict]:
+    """Turn money discounts (per line, and one for the whole purchase spread by value) into
+    order lines at a net unit cost. When the net doesn't divide evenly over a whole quantity the
+    line is split in two (some units one step dearer), so the total is exact to the last fils."""
+    step = Decimal(1).scaleb(-decimals)
+    nets = []
+    for number, line in enumerate(lines, start=1):
+        gross = round_money(line["quantity"] * line["unit_cost"], decimals)
+        off = line.get("discount") or ZERO
+        if off < 0 or off > gross:
+            raise PurchaseError(
+                f"Line {number}: the discount must be between 0 and {gross}.", "lines"
+            )
+        nets.append(gross - off)
+    total = sum(nets, ZERO)
+    if order_discount < 0 or order_discount > total:
+        raise PurchaseError(f"The discount must be between 0 and {total}.", "discount")
+    spread = ZERO
+    result = []
+    for index, (line, net) in enumerate(zip(lines, nets, strict=True)):
+        if order_discount > 0 and total > 0:
+            share = (
+                order_discount - spread
+                if index == len(lines) - 1
+                else round_money(order_discount * net / total, decimals)
+            )
+            share = min(share, net)
+            spread += share
+            net -= share
+        quantity = line["quantity"]
+        base = {"product": line["product"], "tax_rate": ZERO, "discount_percent": ZERO}
+        if net == round_money(quantity * line["unit_cost"], decimals):
+            result.append({**base, "quantity": quantity, "unit_cost": line["unit_cost"]})
+            continue
+        unit = (net / quantity).quantize(step, rounding="ROUND_DOWN")
+        left = net - round_money(unit * quantity, decimals)
+        dearer = left / step
+        whole = quantity == quantity.to_integral_value()
+        if left > 0 and whole and dearer == dearer.to_integral_value() and dearer < quantity:
+            result.append({**base, "quantity": quantity - dearer, "unit_cost": unit})
+            result.append({**base, "quantity": dearer, "unit_cost": unit + step})
+        else:
+            result.append({**base, "quantity": quantity, "unit_cost": unit})
+    return result
+
+
+@transaction.atomic
+def quick_purchase(user, data: dict) -> dict:
+    """A purchase from one screen. Always makes and sends the purchase order; when the goods
+    are here ("received") it also receives everything into the warehouse and books the
+    supplier's bill, and pays `paid_amount` from `paid_from` if given.
+
+    Discounts are money off, folded into the unit costs. Shipping (company currency) is a landed
+    cost on the goods receipt: it raises the cost of the goods, not what the supplier is owed."""
+    warehouse = data["warehouse"]
+    supplier = data["supplier"]
+    company = warehouse.company
+    on_date = data["date"]
+    received = data.get("status", "received") == "received"
+    shipping = data.get("shipping") or ZERO
+    paid = data.get("paid_amount") or ZERO
+    if supplier.company_id != company.pk:
+        raise PurchaseError("Choose a supplier of the same company.", "supplier")
+    if not supplier.is_active:
+        raise PurchaseError("This supplier is inactive.", "supplier")
+    if not data.get("lines"):
+        raise PurchaseError("Add at least one product.", "lines")
+    for number, line in enumerate(data["lines"], start=1):
+        product = line["product"]
+        if not product.is_active:
+            raise PurchaseError(f"Line {number}: {product.sku} is inactive.", "lines")
+        if line["quantity"] <= 0:
+            raise PurchaseError(f"Line {number}: quantity must be positive.", "lines")
+        if (
+            not product.uom.allow_decimal
+            and line["quantity"] != line["quantity"].to_integral_value()
+        ):
+            raise PurchaseError(
+                f"Line {number}: {product.sku} is bought in whole {product.uom.code}.", "lines"
+            )
+        if line["unit_cost"] < 0:
+            raise PurchaseError(f"Line {number}: the cost can't be negative.", "lines")
+    if shipping < 0:
+        raise PurchaseError("Shipping can't be negative.", "shipping")
+    if paid < 0:
+        raise PurchaseError("The amount paid can't be negative.", "paid_amount")
+    if paid > 0 and not received:
+        raise PurchaseError("Pay when the goods are received.", "paid_amount")
+    if paid > 0 and data.get("paid_from") is None:
+        raise PurchaseError("Choose the account it was paid from.", "paid_from")
+
+    currency = supplier.currency_id
+    rate = (
+        Decimal(1) if currency == company.currency_id else document_rate(company, currency, on_date)
+    )
+    notes = (data.get("notes") or "").strip()
+    if shipping > 0 and not received:
+        notes = " · ".join(filter(None, [notes, f"Shipping {shipping} {company.currency_id}"]))
+    order = PurchaseOrder.objects.create(
+        company=company,
+        date=on_date,
+        supplier=supplier,
+        currency_id=currency,
+        exchange_rate=rate,
+        reference=data.get("reference") or "",
+        notes=notes,
+        branch=warehouse.branch,
+        warehouse=warehouse,
+        created_by=user,
+        updated_by=user,
+    )
+    specs = _discounted_lines(
+        data["lines"], data.get("discount") or ZERO, currency_decimals(currency)
+    )
+    PurchaseOrderLine.objects.bulk_create(
+        [PurchaseOrderLine(order=order, sequence=index, **spec) for index, spec in enumerate(specs)]
+    )
+    order = send_order(order, user)
+    result = {"order": order, "receipt": None, "bill": None, "payment": None}
+    if not received:
+        return result
+
+    receipt = GoodsReceipt.objects.create(
+        company=company,
+        date=on_date,
+        order=order,
+        warehouse=warehouse,
+        supplier_reference=data.get("reference") or "",
+        freight_cost=shipping,
+        notes=notes,
+        created_by=user,
+        updated_by=user,
+    )
+    order_lines = list(order.lines.all())
+    GoodsReceiptLine.objects.bulk_create(
+        [
+            GoodsReceiptLine(receipt=receipt, order_line=ln, quantity=ln.quantity)
+            for ln in order_lines
+        ]
+    )
+    receipt = post_goods_receipt(receipt, user)
+    result["receipt"] = receipt
+    order.refresh_from_db()
+    if order.total <= 0:
+        return result  # nothing to pay for (free goods): no bill
+
+    bill = SupplierInvoice.objects.create(
+        company=company,
+        date=on_date,
+        supplier=supplier,
+        currency_id=currency,
+        exchange_rate=rate,
+        reference=order.number,
+        supplier_number=data.get("reference") or "",
+        notes=notes,
+        order=order,
+        created_by=user,
+        updated_by=user,
+    )
+    SupplierInvoiceLine.objects.bulk_create(
+        [
+            SupplierInvoiceLine(
+                invoice=bill,
+                product_id=receipt_line.order_line.product_id,
+                quantity=receipt_line.quantity,
+                unit_cost=receipt_line.order_line.unit_cost,
+                receipt_line=receipt_line,
+                sequence=index,
+            )
+            for index, receipt_line in enumerate(receipt.lines.select_related("order_line"))
+        ]
+    )
+    bill = post_supplier_invoice(bill, user)
+    result["bill"] = bill
+    if paid > 0:
+        if paid > bill.total:
+            raise PurchaseError(f"The amount paid can't be more than {bill.total}.", "paid_amount")
+        journal = data["paid_from"]
+        if journal.company_id != company.pk:
+            raise PurchaseError("Choose an account of the same company.", "paid_from")
+        payment = SupplierPayment.objects.create(
+            company=company,
+            date=on_date,
+            supplier=supplier,
+            method=SupplierPayment.Method.CASH
+            if journal.journal_type == "cash"
+            else SupplierPayment.Method.BANK,
+            journal=journal,
+            reference=order.number,
+            currency_id=currency,
+            exchange_rate=rate,
+            amount=paid,
+            notes=f"Paid with purchase {order.number}",
+            created_by=user,
+            updated_by=user,
+        )
+        PaymentAllocation.objects.create(payment=payment, invoice=bill, amount=paid)
+        result["payment"] = post_supplier_payment(payment, user)
+        bill.refresh_from_db()
+    return result

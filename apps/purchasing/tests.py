@@ -587,3 +587,109 @@ def test_purchase_return_takes_stock_out_and_settles_the_bill(
     ).json()
     assert admin_api.post(f"{RET}{too_many['id']}/post/").status_code == 400
     assert qty(main, downlight) == 15
+
+
+# --- One-screen purchase --------------------------------------------------------------------------
+
+QUICK = f"{PO}quick/"
+
+
+def quick_payload(supplier, warehouse, lines, **extra):
+    return {
+        "date": DAY,
+        "supplier": supplier.id,
+        "warehouse": warehouse.id,
+        "lines": lines,
+        **extra,
+    }
+
+
+def test_quick_purchase_received_raises_stock_and_what_we_owe(
+    admin_api, kuwait, books, warehouses, local_supplier, downlight
+):
+    response = admin_api.post(
+        QUICK,
+        quick_payload(
+            local_supplier,
+            warehouses["kw_main"],
+            [{"product": downlight.id, "quantity": "7", "unit_cost": "3.000", "discount": "0.500"}],
+            discount="0.500",
+            shipping="1.400",
+        ),
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    body = response.json()
+    assert body["status"] == "received"
+    assert body["receipt_number"] and body["bill_number"]
+    # 7 × 3.000 = 21.000, less 0.500 on the line and 0.500 on the purchase: exactly 20.000
+    assert (body["total"], body["bill_total"], body["bill_due"]) == ("20.000", "20.000", "20.000")
+    assert qty(warehouses["kw_main"], downlight) == Decimal(7)
+    bill = SupplierInvoice.objects.get(order_id=body["id"])
+    assert bill.status == SupplierInvoice.Status.POSTED
+    # Shipping is part of the goods' cost: (20.000 + 1.400) / 7
+    cost = ProductCost.objects.get(company=kuwait, product=downlight)
+    assert round(cost.average_cost, 3) == Decimal("3.057")
+    balance = admin_api.get(f"/api/v1/purchasing/suppliers/{local_supplier.id}/balance/")
+    if balance.status_code == 200:
+        assert balance.json()["amount_due"] == "20.000"
+
+
+def test_quick_purchase_ordered_only_sends_the_order(
+    admin_api, kuwait, books, warehouses, local_supplier, downlight
+):
+    response = admin_api.post(
+        QUICK,
+        quick_payload(
+            local_supplier,
+            warehouses["kw_main"],
+            [{"product": downlight.id, "quantity": "5", "unit_cost": "2.000"}],
+            status="ordered",
+        ),
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    body = response.json()
+    assert (body["status"], body["receipt_number"], body["bill_number"]) == ("sent", None, None)
+    assert qty(warehouses["kw_main"], downlight) == Decimal(0)
+    assert not SupplierInvoice.objects.exists()
+
+    paid_early = admin_api.post(
+        QUICK,
+        quick_payload(
+            local_supplier,
+            warehouses["kw_main"],
+            [{"product": downlight.id, "quantity": "5", "unit_cost": "2.000"}],
+            status="ordered",
+            paid_amount="1",
+        ),
+        format="json",
+    )
+    assert paid_early.status_code == 400
+    assert PurchaseOrder.objects.count() == 1  # nothing half-saved
+
+
+def test_quick_purchase_paid_now_reduces_the_due(
+    admin_api, kuwait, books, warehouses, local_supplier, downlight
+):
+    from apps.accounting.models import Journal
+
+    cash = Journal.objects.get(company=kuwait, code="CS")
+    response = admin_api.post(
+        QUICK,
+        quick_payload(
+            local_supplier,
+            warehouses["kw_main"],
+            [{"product": downlight.id, "quantity": "10", "unit_cost": "2.000"}],
+            paid_amount="12.000",
+            paid_from=cash.id,
+        ),
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    body = response.json()
+    assert body["payment_number"]
+    assert (body["bill_total"], body["bill_due"]) == ("20.000", "8.000")
+    assert (body["paid_amount"], body["due_amount"]) == ("12.000", "8.000")
+    bill = SupplierInvoice.objects.get(order_id=body["id"])
+    assert bill.status == SupplierInvoice.Status.PARTIALLY_PAID

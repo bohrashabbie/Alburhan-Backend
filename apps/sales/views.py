@@ -341,6 +341,8 @@ class DeliveryViewSet(CompanyScopedModelViewSet):
 
 
 class ReceiptFilter(DateRangeFilter):
+    invoice = django_filters.NumberFilter(field_name="allocations__invoice", distinct=True)
+
     class Meta:
         model = Receipt
         fields = ["company", "branch", "customer", "status", "method", "journal"]

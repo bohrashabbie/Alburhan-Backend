@@ -624,3 +624,112 @@ def test_discount_given_as_an_amount_is_exact(admin_api, register, shift, downli
         format="json",
     )
     assert too_much.status_code == 400
+
+
+# --- The old system's till: shipping, sample invoice, notes, Link, balance due ------------------
+
+
+def test_shipping_is_added_to_the_bill_and_booked_to_sales(admin_api, shift, downlight):
+    response = admin_api.post(
+        f"{SALES}checkout/",
+        cart(
+            shift["id"],
+            [{"product": downlight.id, "quantity": "2"}],
+            [{"method": "cash", "amount": "11.000"}],
+            shipping="2.000",
+            sale_note="Leave at the gate",
+            staff_note="Packed by Ravi",
+            payment_note="Paid in coins",
+        ),
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    sale = response.json()
+    assert sale["total"] == "11.000"  # 2 × 4.500 + 2.000 shipping
+    assert sale["shipping"] == "2.000"
+    assert (sale["sale_note"], sale["staff_note"]) == ("Leave at the gate", "Packed by Ravi")
+    invoice = Invoice.objects.get(pk=sale["invoice"])
+    assert [ln.product.sku for ln in invoice.lines.order_by("sequence")] == [
+        "MS-DL-10W",
+        "SHIPPING",
+    ]
+    assert "Paid in coins" in SalePayment.objects.get(sale_id=sale["id"]).receipt.notes
+
+
+def test_sample_invoice_keeps_prices_and_totals_zero(admin_api, shift, downlight, stocked):
+    response = admin_api.post(
+        f"{SALES}checkout/",
+        cart(shift["id"], [{"product": downlight.id, "quantity": "3"}], [], sample=True),
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    sale = response.json()
+    assert (sale["total"], sale["is_sample"]) == ("0.000", True)
+    line = Invoice.objects.get(pk=sale["invoice"]).lines.get()
+    assert (line.unit_price, line.discount_percent) == (Decimal("4.500"), Decimal(100))
+    assert qty(stocked, downlight) == Decimal(17)  # the goods still leave the store
+
+
+def test_only_a_manager_gives_a_sample_invoice(api, make_user, make_role, shift, downlight, kuwait):
+    cashier = make_user((make_role("cashier-x", "pos.sale.create", "pos.sale.view"), kuwait, None))
+    api.force_authenticate(cashier)
+    response = api.post(
+        f"{SALES}checkout/",
+        cart(shift["id"], [{"product": downlight.id, "quantity": "1"}], [], sample=True),
+        format="json",
+    )
+    assert response.status_code == 400
+    assert "sample" in response.json()["fields"]
+
+
+def test_named_customer_may_leave_a_balance_due_walk_in_may_not(
+    admin_api, shift, downlight, kuwait
+):
+    short = admin_api.post(
+        f"{SALES}checkout/",
+        cart(
+            shift["id"],
+            [{"product": downlight.id, "quantity": "2"}],
+            [{"method": "cash", "amount": "5"}],
+        ),
+        format="json",
+    )
+    assert short.status_code == 400
+    assert "payments" in short.json()["fields"]
+
+    buyer = Customer.objects.create(
+        company=kuwait, code="KW-CUS-9", name="Contractor", mobile="+965 1"
+    )
+    on_account = admin_api.post(
+        f"{SALES}checkout/",
+        cart(
+            shift["id"],
+            [{"product": downlight.id, "quantity": "2"}],
+            [{"method": "link", "amount": "5", "reference": "PL-1"}],
+            customer=buyer.id,
+        ),
+        format="json",
+    )
+    assert on_account.status_code == 201, on_account.json()
+    invoice = Invoice.objects.get(pk=on_account.json()["invoice"])
+    assert (invoice.amount_paid, invoice.amount_due) == (Decimal("5.000"), Decimal("4.000"))
+    assert on_account.json()["payments"][0]["method"] == "link"
+
+
+def test_stores_and_today_for_the_toolbar(admin_api, shift, register, downlight):
+    stores = admin_api.get(f"{REG}{register.id}/stores/", {"products": str(downlight.id)}).json()
+    assert stores[str(downlight.id)][0]["is_register_store"] is True
+    assert stores[str(downlight.id)][0]["free"] == "20"
+
+    admin_api.post(
+        f"{SALES}checkout/",
+        cart(
+            shift["id"],
+            [{"product": downlight.id, "quantity": "2"}],
+            [{"method": "cash", "amount": "9"}],
+        ),
+        format="json",
+    )
+    today = admin_api.get(f"{REG}{register.id}/today/").json()
+    # 9.000 sold, goods cost 2 × 2.000 → 5.000 profit
+    assert (today["sales_count"], today["sales_total"], today["profit"]) == (1, "9.000", "5.000")

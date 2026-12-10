@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import django_filters
 from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404
@@ -20,10 +22,19 @@ from .services import (
     open_shift,
     register_catalog,
     stock_by_store,
+    stock_by_store_many,
+    today_summary,
     usable_coupon,
     usable_gift_card,
     void_sale,
 )
+
+
+def _int_or_none(value: str | None) -> int | None:
+    try:
+        return int(value) if value else None
+    except ValueError:
+        return None
 
 
 def _raise(exc: PosError):
@@ -42,7 +53,12 @@ class RegisterViewSet(CompanyScopedModelViewSet):
     )
     serializer_class = serializers.RegisterSerializer
     permission_resource = "pos.register"
-    action_permissions = {"catalog": "pos.sale.create", "stock": "pos.sale.create"}
+    action_permissions = {
+        "catalog": "pos.sale.create",
+        "stock": "pos.sale.create",
+        "stores": "pos.sale.create",
+        "today": "pos.sale.create",
+    }
     branch_lookup = "branch"
     branch_field = "branch"
     filterset_fields = ["company", "branch", "is_active"]
@@ -65,6 +81,8 @@ class RegisterViewSet(CompanyScopedModelViewSet):
                 search=request.query_params.get("search", ""),
                 category_id=category_id,
                 limit=min(int(request.query_params.get("limit", 60) or 60), 200),
+                brand_id=_int_or_none(request.query_params.get("brand")),
+                featured=request.query_params.get("featured") in ("1", "true"),
             )
         )
 
@@ -76,6 +94,25 @@ class RegisterViewSet(CompanyScopedModelViewSet):
             Product.objects.all(), pk=request.query_params.get("product") or 0
         )
         return Response(stock_by_store(register, product))
+
+    @action(detail=True, methods=["get"], url_path="stores")
+    def stores(self, request, pk=None):
+        """Free stock of each of ?products=1,2,3 in every store: the cashier says where each
+        product of the sale is taken from."""
+        register = get_object_or_404(self.get_queryset(), pk=pk)
+        ids = [
+            int(part)
+            for part in (request.query_params.get("products") or "").split(",")
+            if part.strip().isdigit()
+        ][:200]
+        rows = stock_by_store_many(register, ids)
+        return Response({str(product): stores for product, stores in rows.items()})
+
+    @action(detail=True, methods=["get"])
+    def today(self, request, pk=None):
+        """Today's sales count, total and profit on this register."""
+        register = get_object_or_404(self.get_queryset(), pk=pk)
+        return Response(today_summary(register))
 
 
 class ShiftFilter(django_filters.FilterSet):
@@ -205,6 +242,11 @@ class SaleViewSet(
                 customer=cart.get("customer"),
                 reference=cart.get("reference", ""),
                 coupon=cart.get("coupon", ""),
+                shipping=cart.get("shipping") or Decimal(0),
+                sample=cart.get("sample", False),
+                sale_note=cart.get("sale_note", ""),
+                staff_note=cart.get("staff_note", ""),
+                payment_note=cart.get("payment_note", ""),
             )
         except PosError as exc:
             _raise(exc)

@@ -205,7 +205,9 @@ def _refresh_invoice_status(invoice: Invoice) -> None:
 
 
 @transaction.atomic
-def post_invoice(invoice: Invoice, user=None) -> Invoice:
+def post_invoice(invoice: Invoice, user=None, allow_zero: bool = False) -> Invoice:
+    """Number and book an invoice. `allow_zero`: a sample invoice (everything given free) is
+    posted with a zero total: no receivable and no income, the goods' cost still leaves stock."""
     invoice = (
         Invoice.objects.select_for_update()
         .select_related("company", "customer", "currency")
@@ -237,7 +239,7 @@ def post_invoice(invoice: Invoice, user=None) -> Invoice:
     recompute(invoice, lines)
     for line in lines:
         line.save(update_fields=["net_amount", "tax_amount", "total_amount"])
-    if invoice.total <= 0:
+    if invoice.total < 0 or (invoice.total == 0 and not allow_zero):
         raise SalesError("The invoice total must be greater than zero.", "lines")
 
     accounts = _accounts(invoice.company)
@@ -248,6 +250,13 @@ def post_invoice(invoice: Invoice, user=None) -> Invoice:
             or _settings(invoice.company).default_payment_terms_days
         )
         invoice.due_date = invoice.date + timedelta(days=terms)
+    if invoice.total == 0:
+        # Nothing owed and nothing earned: no journal entry, and nothing left to pay.
+        invoice.status = Invoice.Status.PAID
+        invoice.posted_at = timezone.now()
+        invoice.updated_by = user
+        invoice.save()
+        return invoice
     journal_lines = [
         LineSpec(
             accounts.receivable,

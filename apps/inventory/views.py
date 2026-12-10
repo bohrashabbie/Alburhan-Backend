@@ -95,7 +95,10 @@ class AdjustmentViewSet(WarehouseDocumentViewSet):
     )
     serializer_class = serializers.AdjustmentSerializer
     permission_resource = "inventory.adjustment"
-    action_permissions = {"post": "inventory.adjustment.post"}
+    action_permissions = {
+        "post": "inventory.adjustment.post",
+        "manual_product": "inventory.adjustment.create",
+    }
     filterset_fields = ["company", "warehouse", "status", "reason"]
     search_fields = ["number", "note", "lines__product__sku"]
     distinct_scope = True
@@ -107,6 +110,42 @@ class AdjustmentViewSet(WarehouseDocumentViewSet):
         except StockError as exc:
             _raise(exc)
         return Response(self.get_serializer(self.get_queryset().get(pk=pk)).data)
+
+    @extend_schema(request=serializers.ManualProductSerializer)
+    @action(detail=False, methods=["post"], url_path="manual-product")
+    def manual_product(self, request):
+        """A product that isn't in the catalogue: it is registered under its category so it can
+        go on the adjustment. The adjustment's own line books the quantity, so none is booked
+        here."""
+        from .services import register_manual_product
+
+        data = serializers.ManualProductSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        warehouse = data.validated_data["warehouse"]
+        if not request.user.has_erp_permission(
+            "inventory.adjustment.create", warehouse.company_id, warehouse.branch_id
+        ):
+            raise PermissionDenied("You can't adjust stock in that warehouse.")
+        try:
+            product, _ = register_manual_product(
+                request.user,
+                {**data.validated_data, "quantity": 0},
+                source="a stock adjustment",
+            )
+        except StockError as exc:
+            _raise(exc)
+        return Response(
+            {
+                "product": {
+                    "id": product.pk,
+                    "sku": product.sku,
+                    "name": product.name,
+                    "name_ar": product.name_ar,
+                    "uom": product.uom.code,
+                }
+            },
+            status=201,
+        )
 
 
 class TransferViewSet(CompanyScopedModelViewSet):

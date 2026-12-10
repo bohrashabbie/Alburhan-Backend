@@ -5,7 +5,14 @@ import pytest
 from apps.accounting.models import JournalEntry
 from apps.accounting.setup import set_up_company
 from apps.catalog.models import Product, ProductCategory, UnitOfMeasure
-from apps.inventory.models import ProductCost, Reservation, StockBalance, StockMove, StockStatus
+from apps.inventory.models import (
+    ProductCost,
+    Reservation,
+    StockAdjustmentLine,
+    StockBalance,
+    StockMove,
+    StockStatus,
+)
 from apps.inventory.services import StockError, available_quantity, reserve
 
 pytestmark = pytest.mark.django_db
@@ -722,3 +729,25 @@ def test_transfer_can_add_a_product_not_in_the_catalogue(
         f"{TRF}manual-product/", {**body, "sku": "track-light-30w-black"}, format="json"
     )
     assert again.status_code == 400 and "already exists" in again.json()["fields"]["sku"]
+
+
+def test_adjustment_can_register_a_product_that_is_not_in_the_catalogue(
+    admin_api, kuwait, warehouses, downlight
+):
+    """The product lands in the catalogue under its category with no stock; the adjustment's
+    own line is what books the quantity."""
+    response = admin_api.post(
+        f"{ADJ}manual-product/",
+        {
+            "warehouse": warehouses["kw_main"].id,
+            "name": "Garden spike 7W",
+            "category": downlight.category_id,
+            "uom": downlight.uom_id,
+            "quantity": "9",
+        },
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    product = Product.objects.get(pk=response.json()["product"]["id"])
+    assert product.sku == "GARDEN-SPIKE-7W" and product.category_id == downlight.category_id
+    assert not StockAdjustmentLine.objects.filter(product=product).exists()
