@@ -249,7 +249,7 @@ def test_split_knet_and_cash_with_service_line(
     assert qty(register.warehouse, downlight) == Decimal(19)
 
 
-def test_checkout_rejections(admin_api, kuwait, register, shift, downlight, uae):
+def test_checkout_rejections(admin_api, kuwait, register, shift, downlight, uae, warehouses):
     url = f"{SALES}checkout/"
     short = admin_api.post(
         url,
@@ -265,6 +265,18 @@ def test_checkout_rejections(admin_api, kuwait, register, shift, downlight, uae)
     )
     assert card_over.status_code == 400 and "card" in card_over.json()["fields"]["payments"]
 
+    # Another store has 10: the till's store may not go below zero while the goods exist.
+    move(
+        kuwait,
+        warehouses["kw_main"],
+        downlight,
+        StockStatus.AVAILABLE,
+        Decimal(10),
+        on_date=date(2026, 3, 1),
+        move_type=StockMove.MoveType.ADJUSTMENT,
+        affects_cost=True,
+        unit_cost=Decimal("2"),
+    )
     too_many = admin_api.post(
         url,
         cart(
@@ -733,3 +745,41 @@ def test_stores_and_today_for_the_toolbar(admin_api, shift, register, downlight)
     today = admin_api.get(f"{REG}{register.id}/today/").json()
     # 9.000 sold, goods cost 2 × 2.000 → 5.000 profit
     assert (today["sales_count"], today["sales_total"], today["profit"]) == (1, "9.000", "5.000")
+
+
+def test_goods_no_store_has_go_below_zero_in_the_chosen_store(
+    admin_api, kuwait, register, shift, downlight, warehouses
+):
+    # 20 in the till's store and none anywhere else: 23 can still be sold, the store shows -3.
+    line = {"product": downlight.id, "quantity": "23"}
+    response = admin_api.post(
+        f"{SALES}checkout/",
+        cart(shift["id"], [line], [{"method": "cash", "amount": "103.500"}]),
+        format="json",
+    )
+    assert response.status_code == 201, response.json()
+    assert qty(warehouses["kw_sr1"], downlight) == Decimal(-3)
+
+
+def test_a_store_cannot_go_below_zero_while_another_store_has_the_goods(
+    admin_api, kuwait, register, shift, downlight, warehouses
+):
+    move(
+        kuwait,
+        warehouses["kw_main"],
+        downlight,
+        StockStatus.AVAILABLE,
+        Decimal(10),
+        on_date=date(2026, 3, 1),
+        move_type=StockMove.MoveType.ADJUSTMENT,
+        affects_cost=True,
+        unit_cost=Decimal("2"),
+    )
+    line = {"product": downlight.id, "quantity": "23"}
+    response = admin_api.post(
+        f"{SALES}checkout/",
+        cart(shift["id"], [line], [{"method": "cash", "amount": "103.500"}]),
+        format="json",
+    )
+    assert response.status_code == 400
+    assert qty(warehouses["kw_sr1"], downlight) == Decimal(20)

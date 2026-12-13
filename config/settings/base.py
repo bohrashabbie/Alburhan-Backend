@@ -116,12 +116,9 @@ CACHES["default"]["TIMEOUT"] = 60 * 60
 AUTH_USER_MODEL = "users.User"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
-AUTH_PASSWORD_VALIDATORS = [
-    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
-    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},
-    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
-    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
-]
+# No password rules for now, at the owner's request: any password is accepted (the shop uses one
+# shared numeric password while everyone moves over). Put the validators back before going wider.
+AUTH_PASSWORD_VALIDATORS: list[dict] = []
 
 # --- Internationalisation: English + Arabic (RTL handled by the frontends) ---
 LANGUAGE_CODE = "en"

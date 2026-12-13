@@ -71,7 +71,6 @@ def _centre_on_first_row(sheet, picture) -> None:
 
 
 TERMS = [
-    ("Delivery", "7-14 Working days after confirmation of order."),
     ("Payment", "100%  Advance"),
     ("Offer Validity", "{validity}"),
     ("Return", "15 Days"),

@@ -658,6 +658,19 @@ def make_sale(
                 continue
             for warehouse, quantity in sources:
                 by_warehouse.setdefault(warehouse.pk, (warehouse, []))[1].append((ln, quantity))
+        # Goods that no store has enough of (all stores together) may still be sold: the
+        # shortfall comes off the chosen store, which then shows a minus quantity.
+        stock_ids = [ln.product_id for ln in invoice.lines.all() if ln.product.product_type == Product.ProductType.STOCK]
+        everywhere = stock_by_store_many(register, stock_ids) if stock_ids else {}
+        wanted: dict[int, Decimal] = {}
+        for ln in invoice.lines.all():
+            if ln.product_id in everywhere:
+                wanted[ln.product_id] = wanted.get(ln.product_id, ZERO) + ln.quantity
+        negative_ok = {
+            pid
+            for pid, quantity in wanted.items()
+            if quantity > sum((Decimal(row["free"]) for row in everywhere[pid]), ZERO)
+        }
         delivery = None
         stock_sources = []
         ordered = sorted(
@@ -679,7 +692,7 @@ def make_sale(
             DeliveryLine.objects.bulk_create(
                 [DeliveryLine(delivery=note, invoice_line=ln, quantity=qty) for ln, qty in picked]
             )
-            note = post_delivery(note, user)
+            note = post_delivery(note, user, negative_ok=negative_ok)
             delivery = delivery or note
             stock_sources += [
                 {

@@ -4,7 +4,10 @@
 set -eu
 cd "$(dirname "$0")"
 DATABASE_URL=$(grep '^DATABASE_URL=' api.env | cut -d= -f2-)
-TARGET=${BACKUP_DIR:-/var/backups/alburhan}
+# Inside the api container the database is "host.docker.internal"; pg_dump runs on the host's own
+# network here, where that name does not exist, so point it at the host itself.
+DATABASE_URL=$(printf '%s' "$DATABASE_URL" | sed 's/@host\.docker\.internal\([:/]\)/@127.0.0.1\1/')
+TARGET=${BACKUP_DIR:-$HOME/backups}
 STAMP=$(date +%Y-%m-%d_%H%M)
 mkdir -p "$TARGET"
 docker run --rm --network host postgres:17-alpine \

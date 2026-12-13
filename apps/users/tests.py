@@ -100,20 +100,15 @@ def test_change_own_password(api, make_user):
         format="json",
     )
     assert wrong.status_code == 400 and "current_password" in wrong.json()["fields"]
-    weak = api.post(
-        "/api/v1/me/password/",
-        {"current_password": "pass-12345", "new_password": "12345678"},
-        format="json",
-    )
-    assert weak.status_code == 400
+    # No password rules for now (owner's request): a short, all-number password is accepted.
     ok = api.post(
         "/api/v1/me/password/",
-        {"current_password": "pass-12345", "new_password": "Better-pass-2026"},
+        {"current_password": "pass-12345", "new_password": "786110"},
         format="json",
     )
     assert ok.status_code == 204
     user.refresh_from_db()
-    assert user.check_password("Better-pass-2026")
+    assert user.check_password("786110")
 
 
 def test_country_admin_cannot_take_over_other_countries(api, make_role, make_user, kuwait, uae):

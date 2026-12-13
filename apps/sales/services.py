@@ -340,7 +340,9 @@ def cancel_invoice(invoice: Invoice, on_date: date, user=None) -> Invoice:
 
 
 @transaction.atomic
-def post_delivery(delivery: DeliveryNote, user=None) -> DeliveryNote:
+def post_delivery(delivery: DeliveryNote, user=None, negative_ok=frozenset()) -> DeliveryNote:
+    """Post a delivery note: stock leaves the warehouse at average cost. Products in `negative_ok`
+    may take the warehouse below zero (a till sale of goods no store has)."""
     delivery = (
         DeliveryNote.objects.select_for_update()
         .select_related("company", "invoice", "warehouse")
@@ -373,7 +375,7 @@ def post_delivery(delivery: DeliveryNote, user=None) -> DeliveryNote:
             free = available_quantity(delivery.warehouse, product) - reserved_quantity(
                 delivery.warehouse, product
             )
-            if line.quantity > free:
+            if line.quantity > free and product.pk not in negative_ok:
                 raise SalesError(
                     f"Only {_qty(max(free, ZERO))} {product.sku} free in {delivery.warehouse.name}.",
                     "lines",
@@ -391,6 +393,7 @@ def post_delivery(delivery: DeliveryNote, user=None) -> DeliveryNote:
                     reference=delivery.number,
                     source=delivery,
                     user=user,
+                    allow_negative=product.pk in negative_ok,
                 )
             except StockError as exc:
                 raise SalesError(exc.message, exc.field) from exc

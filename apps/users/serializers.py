@@ -131,7 +131,7 @@ def assert_can_manage(actor, target) -> None:
 class UserSerializer(serializers.ModelSerializer):
     """Account details only. Access is granted separately through /access/user-roles/."""
 
-    password = serializers.CharField(write_only=True, required=False, min_length=8)
+    password = serializers.CharField(write_only=True, required=False)
     avatar_url = serializers.SerializerMethodField()
     access = serializers.SerializerMethodField()
 
@@ -232,7 +232,7 @@ class UserSerializer(serializers.ModelSerializer):
 
 class PasswordChangeSerializer(serializers.Serializer):
     current_password = serializers.CharField(write_only=True)
-    new_password = serializers.CharField(write_only=True, min_length=8)
+    new_password = serializers.CharField(write_only=True)
 
     def validate_current_password(self, value):
         if not self.context["request"].user.check_password(value):

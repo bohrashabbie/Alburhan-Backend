@@ -43,7 +43,11 @@ class StockBalance(models.Model):
             models.UniqueConstraint(
                 fields=["warehouse", "product", "status"], name="uniq_stock_balance"
             ),
-            models.CheckConstraint(condition=models.Q(quantity__gte=0), name="stock_not_negative"),
+            # Only sellable stock may show a minus (a till sale of goods no store has in the books yet).
+            models.CheckConstraint(
+                condition=models.Q(quantity__gte=0) | models.Q(status="available"),
+                name="stock_not_negative",
+            ),
         ]
         indexes = [models.Index(fields=["company", "product"])]
 

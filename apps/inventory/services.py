@@ -60,8 +60,12 @@ def move(
     source=None,
     note: str = "",
     user=None,
+    allow_negative: bool = False,
 ) -> StockMove:
     """Change one balance by `quantity` (signed).
+
+    `allow_negative` lets an issue take the balance below zero: a shop sale of goods that no
+    store has in the books yet. The shortfall shows as a minus quantity until stock is added.
 
     `affects_cost` is True when stock enters or leaves the company (adjustments, counts, receipts,
     issues): it updates the weighted-average cost and the stock value. Internal moves (transfers,
@@ -80,7 +84,7 @@ def move(
         warehouse=warehouse, product=product, status=status, defaults={"company": company}
     )
     balance = StockBalance.objects.select_for_update().get(pk=balance.pk)
-    if balance.quantity + quantity < 0:
+    if balance.quantity + quantity < 0 and not (allow_negative and quantity < 0):
         label = StockStatus(status).label.lower()
         raise StockError(
             f"Not enough {product.sku} {label} in {warehouse.name}: {_qty(balance.quantity)} on hand.",
