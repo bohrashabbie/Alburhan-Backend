@@ -599,6 +599,14 @@ def test_big_order_takes_stock_from_several_stores(
         ("Main", "7"),
     ]
     assert Invoice.objects.get(pk=sale["invoice"]).deliveries.count() == 2
+    # The invoice shows which store each part of the line came from.
+    invoice = admin_api.get(f"/api/v1/sales/invoices/{sale['invoice']}/").json()
+    taken = invoice["lines"][0]["taken_from"]
+    assert [(row["warehouse_name"], row["quantity"], row["status"]) for row in taken] == [
+        ("SR1", "18.0000", "posted"),
+        ("Main", "7.0000", "posted"),
+    ]
+    assert all(row["delivery_number"] for row in taken)
 
     # The store quantities must add up to the line.
     line["sources"][1]["quantity"] = "5"

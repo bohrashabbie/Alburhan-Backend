@@ -236,6 +236,13 @@ class InvoiceViewSet(BranchDocumentViewSet):
             "lines",
             queryset=InvoiceLine.objects.select_related(
                 "product", "product__uom", "product__category"
+            ).prefetch_related(
+                Prefetch(
+                    "deliveries",
+                    queryset=DeliveryLine.objects.select_related(
+                        "delivery", "delivery__warehouse"
+                    ).order_by("delivery__date", "delivery_id"),
+                )
             ),
         )
     )

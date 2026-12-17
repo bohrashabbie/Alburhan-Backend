@@ -1,6 +1,7 @@
 from decimal import Decimal
 
 from django.db import transaction
+from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from apps.access.services import companies_with
@@ -102,12 +103,56 @@ class QuotationLineSerializer(LineSerializerBase):
 
 
 class InvoiceLineSerializer(LineSerializerBase):
+    # Which store each part of the line was (or is to be) taken from: one entry per delivery
+    # note. A till sale split over several stores has one delivery note per store.
+    taken_from = serializers.SerializerMethodField()
+
     class Meta:
         model = InvoiceLine
-        fields = LineSerializerBase.LINE_FIELDS + ["delivered_quantity", "returned_quantity"]
+        fields = LineSerializerBase.LINE_FIELDS + [
+            "delivered_quantity",
+            "returned_quantity",
+            "taken_from",
+        ]
         read_only_fields = LineSerializerBase.READ_ONLY + [
             "delivered_quantity",
             "returned_quantity",
+            "taken_from",
+        ]
+
+    @extend_schema_field(
+        {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "warehouse": {"type": "integer"},
+                    "warehouse_name": {"type": "string"},
+                    "warehouse_name_ar": {"type": "string"},
+                    "quantity": {"type": "string"},
+                    "delivery": {"type": "integer"},
+                    "delivery_number": {"type": "string"},
+                    "delivery_date": {"type": "string"},
+                    "status": {"type": "string"},
+                },
+            },
+        }
+    )
+    def get_taken_from(self, line) -> list[dict]:
+        if not line.pk:
+            return []
+        return [
+            {
+                "warehouse": dl.delivery.warehouse_id,
+                "warehouse_name": dl.delivery.warehouse.name,
+                "warehouse_name_ar": dl.delivery.warehouse.name_ar,
+                "quantity": str(dl.quantity),
+                "delivery": dl.delivery_id,
+                "delivery_number": dl.delivery.number,
+                "delivery_date": dl.delivery.date.isoformat(),
+                "status": dl.delivery.status,
+            }
+            for dl in line.deliveries.all()
         ]
 
 
