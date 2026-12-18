@@ -12,6 +12,7 @@ from django.utils.translation import gettext_lazy as _
 class LegacyDocument(models.Model):
     class Kind(models.TextChoices):
         SALE = "sale", _("Invoice")
+        DUMMY_SALE = "dummy_sale", _("Dummy invoice")
         QUOTATION = "quotation", _("Quotation")
         PURCHASE = "purchase", _("Purchase")
         SALE_RETURN = "sale_return", _("Sale return")
