@@ -222,6 +222,16 @@ def open_shift(register: Register, user, opening_cash: Decimal) -> Shift:
     )
 
 
+@transaction.atomic
+def till_shift(register: Register, user) -> Shift:
+    """The open session a till sells on. Shop staff never open or close one: the first sale opens
+    it (no float) and it stays open; the back office can still close it, and the next sale opens
+    a new one."""
+    locked = Register.objects.select_for_update().get(pk=register.pk)
+    shift = locked.shifts.filter(status=Shift.Status.OPEN).first()
+    return shift or open_shift(locked, user, ZERO)
+
+
 def shift_totals(shift: Shift) -> dict:
     """Sales and money for a shift so far. Expected cash = float + cash kept − cash refunded."""
     decimals = currency_decimals(shift.company.currency_id)

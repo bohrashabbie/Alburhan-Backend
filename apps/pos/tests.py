@@ -416,19 +416,21 @@ def test_close_shift_books_cash_short(admin_api, kuwait, register, shift, downli
         ("6900", "0.500", "0.000"),
         ("1110", "0.000", "0.500"),
     }
-    # Nothing more can be sold or voided on a closed shift.
+    # A sale on the closed shift can't be voided any more.
     sale_id = Sale.objects.get().pk
     assert (
         admin_api.post(f"{SALES}{sale_id}/void/", {"reason": "late"}, format="json").status_code
         == 400
     )
-    blocked = admin_api.post(
+    assert admin_api.get(f"{REG}{register.id}/").json()["open_shift"] is None
+    # A till still showing the closed shift keeps selling: the sale opens a new one.
+    later = admin_api.post(
         f"{SALES}checkout/",
         cart(shift["id"], [{"product": downlight.id}], [{"method": "cash", "amount": "9"}]),
         format="json",
     )
-    assert blocked.status_code == 400 and "shift" in blocked.json()["fields"]
-    assert admin_api.get(f"{REG}{register.id}/").json()["open_shift"] is None
+    assert later.status_code == 201, later.json()
+    assert later.json()["shift"] != shift["id"] and later.json()["shift_status"] == "open"
 
 
 def test_close_with_exact_cash_books_nothing(admin_api, register, shift):
@@ -437,6 +439,43 @@ def test_close_with_exact_cash_books_nothing(admin_api, register, shift):
     ).json()
     assert body["cash_difference"] == "0.000" and body["difference_entry"] is None
     assert Shift.objects.get(pk=shift["id"]).status == "closed"
+
+
+def test_till_sells_without_anyone_opening_a_shift(
+    api, make_role, make_user, kuwait, showroom1, register, downlight
+):
+    salesman = make_role("salesman", "pos.register.view", "pos.sale.create")
+    api.force_authenticate(make_user((salesman, kuwait, showroom1)))
+    assert not register.shifts.exists()
+
+    def sell():
+        return api.post(
+            f"{SALES}checkout/",
+            {
+                "register": register.id,
+                "lines": [{"product": downlight.id}],
+                "payments": [{"method": "cash", "amount": "4.5"}],
+            },
+            format="json",
+        )
+
+    first, second = sell(), sell()
+    assert first.status_code == 201, first.json()
+    assert second.status_code == 201, second.json()
+    # Both sales went on one session, opened by the first sale with no float.
+    assert first.json()["shift"] == second.json()["shift"]
+    opened = Shift.objects.get()
+    assert opened.status == "open" and opened.opening_cash == Decimal(0)
+    assert opened.register_id == register.id
+
+
+def test_till_needs_the_till_or_a_shift(admin_api, downlight):
+    response = admin_api.post(
+        f"{SALES}checkout/",
+        {"lines": [{"product": downlight.id}], "payments": [{"method": "cash", "amount": "9"}]},
+        format="json",
+    )
+    assert response.status_code == 400 and "register" in response.json()["fields"]
 
 
 # --- Access ------------------------------------------------------------------------------------
@@ -461,6 +500,15 @@ def test_branch_cashier_sees_own_branch_only(
     denied = api.post(f"{SHIFTS}open/", {"register": other.id, "opening_cash": "0"}, format="json")
     assert denied.status_code == 403
     assert api.post(f"{SALES}checkout/", {}, format="json").status_code == 403
+    # Selling on another branch's till is refused even without a shift there.
+    seller = make_role("seller", "pos.register.view", "pos.sale.create")
+    api.force_authenticate(make_user((seller, kuwait, showroom1)))
+    sold = api.post(
+        f"{SALES}checkout/",
+        {"register": other.id, "lines": [], "payments": []},
+        format="json",
+    )
+    assert sold.status_code == 403 and not other.shifts.exists()
 
 
 # --- Coupons and gift cards ---------------------------------------------------------------------

@@ -23,6 +23,7 @@ from .services import (
     register_catalog,
     stock_by_store,
     stock_by_store_many,
+    till_shift,
     today_summary,
     usable_coupon,
     usable_gift_card,
@@ -227,13 +228,17 @@ class SaleViewSet(
         data = serializers.CartSerializer(data=request.data)
         data.is_valid(raise_exception=True)
         cart = data.validated_data
-        shift: Shift = cart["shift"]
+        shift: Shift | None = cart.get("shift")
+        register: Register = cart.get("register") or shift.register
         user = request.user
         if not user.is_superuser and not user.has_erp_permission(
-            "pos.sale.create", company_id=shift.company_id, branch_id=shift.register.branch_id
+            "pos.sale.create", company_id=register.company_id, branch_id=register.branch_id
         ):
-            raise PermissionDenied("You can't sell on this register.")
+            raise PermissionDenied("You can't sell on this till.")
         try:
+            # Staff don't open or close sessions: the till's open one is used, or one is opened.
+            if shift is None or shift.status != Shift.Status.OPEN or shift.register_id != register.pk:
+                shift = till_shift(register, user)
             sale = make_sale(
                 shift,
                 user,

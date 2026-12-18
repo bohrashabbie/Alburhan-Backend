@@ -201,8 +201,19 @@ class CartPaymentSerializer(serializers.Serializer):
 
 
 class CartSerializer(serializers.Serializer):
+    register = serializers.PrimaryKeyRelatedField(
+        queryset=Register.objects.select_related("company"),
+        required=False,
+        allow_null=True,
+        default=None,
+        help_text="The till; the sale goes on its open session, opened on the spot if needed.",
+    )
     shift = serializers.PrimaryKeyRelatedField(
-        queryset=Shift.objects.select_related("register", "company")
+        queryset=Shift.objects.select_related("register", "company"),
+        required=False,
+        allow_null=True,
+        default=None,
+        help_text="Older tills send the session instead of the till.",
     )
     customer = serializers.PrimaryKeyRelatedField(
         queryset=Customer.objects.all(), required=False, allow_null=True, default=None
@@ -220,6 +231,11 @@ class CartSerializer(serializers.Serializer):
     sale_note = serializers.CharField(allow_blank=True, required=False, default="")
     staff_note = serializers.CharField(allow_blank=True, required=False, default="")
     payment_note = serializers.CharField(allow_blank=True, required=False, default="")
+
+    def validate(self, attrs):
+        if attrs.get("register") is None and attrs.get("shift") is None:
+            raise serializers.ValidationError({"register": "Choose the till to sell on."})
+        return attrs
 
 
 class VoidSerializer(serializers.Serializer):
