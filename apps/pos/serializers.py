@@ -191,6 +191,15 @@ class CartLineSerializer(serializers.Serializer):
         default=Decimal(0),
         help_text="Money off the whole line; used instead of the percent when above zero.",
     )
+    unit_price = serializers.DecimalField(
+        max_digits=18,
+        decimal_places=3,
+        min_value=Decimal(0),
+        required=False,
+        allow_null=True,
+        default=None,
+        help_text="The price typed at the till; left out, the price list's price is used.",
+    )
     sources = CartSourceSerializer(many=True, required=False, default=list)
 
 

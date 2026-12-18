@@ -522,8 +522,8 @@ def make_sale(
     staff_note: str = "",
     payment_note: str = "",
 ) -> Sale:
-    """Ring up a sale. `lines`: [{product, quantity, discount_percent}], priced from the
-    register's price list. `payments`: [{method, amount, reference}], cash may exceed the bill."""
+    """Ring up a sale. `lines`: [{product, quantity, discount_percent, unit_price}], priced from
+    the register's price list unless a price was typed. `payments`: [{method, amount, reference}], cash may exceed the bill."""
     shift = (
         Shift.objects.select_for_update()
         .select_related(
@@ -606,9 +606,15 @@ def make_sale(
             raise PosError(f"{product.sku}: quantity must be positive.", "lines")
         if not product.uom.allow_decimal and quantity != quantity.to_integral_value():
             raise PosError(f"{product.sku} is sold in whole {product.uom.code}.", "lines")
-        price = get_unit_price(price_list, product, quantity, today)
+        # Shop staff agree the price with the customer, as they did in the previous system: a
+        # price typed at the till wins over the price list's.
+        price = line.get("unit_price")
+        if price is None:
+            price = get_unit_price(price_list, product, quantity, today)
         if price is None:
             raise PosError(f"{product.sku} has no price in {price_list.name}.", "lines")
+        if price <= 0 and not sample:
+            raise PosError(f"{product.sku}: type the price.", "lines")
         amount_off = ZERO if sample else line.get("discount_amount") or ZERO
         if sample:
             # Sample invoice: the unit price stays on the invoice, the whole line is given free.
@@ -670,7 +676,11 @@ def make_sale(
                 by_warehouse.setdefault(warehouse.pk, (warehouse, []))[1].append((ln, quantity))
         # Goods that no store has enough of (all stores together) may still be sold: the
         # shortfall comes off the chosen store, which then shows a minus quantity.
-        stock_ids = [ln.product_id for ln in invoice.lines.all() if ln.product.product_type == Product.ProductType.STOCK]
+        stock_ids = [
+            ln.product_id
+            for ln in invoice.lines.all()
+            if ln.product.product_type == Product.ProductType.STOCK
+        ]
         everywhere = stock_by_store_many(register, stock_ids) if stock_ids else {}
         wanted: dict[int, Decimal] = {}
         for ln in invoice.lines.all():

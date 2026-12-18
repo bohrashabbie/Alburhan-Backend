@@ -29,6 +29,8 @@ BILL_DUE = ExpressionWrapper(
 )
 OPEN_SALES = (Invoice.Status.POSTED, Invoice.Status.PARTIALLY_PAID)
 BOOKED_SALES = (Invoice.Status.POSTED, Invoice.Status.PARTIALLY_PAID, Invoice.Status.PAID)
+# The product the go-live import puts on what customers still owed in the previous system.
+OPENING_SKU = "OPENING-BALANCE"
 OPEN_BILLS = (SupplierInvoice.Status.POSTED, SupplierInvoice.Status.PARTIALLY_PAID)
 BOOKED_BILLS = (*OPEN_BILLS, SupplierInvoice.Status.PAID)
 
@@ -47,13 +49,21 @@ def _posted_lines(company: Company):
 # --- Dashboard ------------------------------------------------------------------------------------
 
 
+def _sales(company: Company):
+    """Booked invoices that are real sales. The unpaid invoices carried over from the previous
+    system are what customers owe, not something sold now, so sales figures leave them out."""
+    return Invoice.objects.filter(company=company, status__in=BOOKED_SALES).exclude(
+        lines__product__sku=OPENING_SKU
+    )
+
+
 def dashboard(company: Company, today: date | None = None, branch_ids=None) -> dict:
     today = today or timezone.localdate()
     money = _money(company)
     month_start = today.replace(day=1)
     prev_month_end = month_start - timedelta(days=1)
     prev_month_start = prev_month_end.replace(day=1)
-    invoices = Invoice.objects.filter(company=company, status__in=BOOKED_SALES)
+    invoices = _sales(company)
     if branch_ids:
         invoices = invoices.filter(branch_id__in=branch_ids)
 
@@ -229,7 +239,7 @@ def business_overview(company: Company, today: date, branch_ids=None) -> dict:
             }
         )
 
-    invoices = Invoice.objects.filter(company=company, status__in=BOOKED_SALES)
+    invoices = _sales(company)
     returns = CreditNote.objects.filter(company=company, status=CreditNote.Status.POSTED)
     bills = SupplierInvoice.objects.filter(company=company, status__in=BOOKED_BILLS)
     if branch_ids:
@@ -319,7 +329,10 @@ def business_overview(company: Company, today: date, branch_ids=None) -> dict:
     scoped = {"branch_id__in": branch_ids} if branch_ids else {}
     recent = {
         "sales": latest(
-            Invoice.objects.filter(company=company, **scoped).exclude(status="draft"), "customer"
+            Invoice.objects.filter(company=company, **scoped)
+            .exclude(status="draft")
+            .exclude(lines__product__sku=OPENING_SKU),
+            "customer",
         ),
         "purchases": latest(
             PurchaseOrder.objects.filter(company=company).exclude(status="draft"), "supplier"
@@ -1104,7 +1117,7 @@ def trade_calendar(
     if kind == "purchase":
         documents = SupplierInvoice.objects.filter(company=company, status__in=BOOKED_BILLS)
     else:
-        documents = Invoice.objects.filter(company=company, status__in=BOOKED_SALES)
+        documents = _sales(company)
         if branch_ids:
             documents = documents.filter(branch_id__in=branch_ids)
     tax = ExpressionWrapper(F("tax_total") * F("exchange_rate"), output_field=AMOUNT)
@@ -1212,9 +1225,8 @@ def sales_targets(company: Company, year: int, month: int) -> dict:
     start, end = date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
     sold = {
         row["salesperson_id"]: row
-        for row in Invoice.objects.filter(
-            company=company, status__in=BOOKED_SALES, date__gte=start, date__lte=end
-        )
+        for row in _sales(company)
+        .filter(date__gte=start, date__lte=end)
         .values("salesperson_id")
         .annotate(amount=Sum(BASE, default=ZERO), count=Count("id"))
     }
@@ -1275,7 +1287,7 @@ def product_movement(
     money = _money(company)
     start = today - timedelta(days=days - 1)
     previous_start = start - timedelta(days=days)
-    invoices = Invoice.objects.filter(company=company, status__in=BOOKED_SALES)
+    invoices = _sales(company)
     if branch_ids:
         invoices = invoices.filter(branch_id__in=branch_ids)
     lines = InvoiceLine.objects.filter(invoice__in=invoices, product__product_type="stock")

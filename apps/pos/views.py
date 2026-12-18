@@ -237,7 +237,11 @@ class SaleViewSet(
             raise PermissionDenied("You can't sell on this till.")
         try:
             # Staff don't open or close sessions: the till's open one is used, or one is opened.
-            if shift is None or shift.status != Shift.Status.OPEN or shift.register_id != register.pk:
+            if (
+                shift is None
+                or shift.status != Shift.Status.OPEN
+                or shift.register_id != register.pk
+            ):
                 shift = till_shift(register, user)
             sale = make_sale(
                 shift,

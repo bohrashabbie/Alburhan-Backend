@@ -37,12 +37,20 @@ DATE_FROM = OpenApiParameter("date_from", str)
 DATE_TO = OpenApiParameter("date_to", str)
 
 
-def _company_for(request, code: str) -> Company:
+def _company_for(request, code: str, any_branch: bool = False) -> Company:
+    """The company asked for. `any_branch` also lets in someone who holds `code` for one branch
+    only; the report must then keep them to their branches."""
+    from apps.access.services import companies_with
+
     try:
         company = Company.objects.get(pk=request.query_params.get("company"))
     except (Company.DoesNotExist, ValueError, TypeError) as exc:
         raise NotFound("Company not found.") from exc
-    if not request.user.has_erp_permission(code, company_id=company.pk):
+    user = request.user
+    allowed = user.has_erp_permission(code, company_id=company.pk) or (
+        any_branch and user.is_active and company.pk in companies_with(user, code)
+    )
+    if not allowed:
         raise PermissionDenied("You do not have this permission for that company.")
     return company
 
@@ -70,7 +78,7 @@ class DashboardView(ReportView):
 
     @extend_schema(parameters=[COMPANY, OpenApiParameter("branch", int)])
     def get(self, request):
-        company = _company_for(request, "reports.dashboard.view")
+        company = _company_for(request, "reports.dashboard.view", any_branch=True)
         user = request.user
         _, branches = user.permission_scope("reports.dashboard.view")
         scope = None if user.is_superuser or not branches else list(branches)
@@ -174,7 +182,7 @@ class CustomerStatementView(ReportView):
     def get(self, request):
         from apps.partners.models import Customer
 
-        company = _company_for(request, "sales.invoice.view")
+        company = _company_for(request, "sales.invoice.view", any_branch=True)
         try:
             customer = Customer.objects.get(
                 pk=request.query_params.get("customer"), company=company
@@ -190,7 +198,7 @@ class CustomerBalancesView(ReportView):
 
     @extend_schema(parameters=[COMPANY])
     def get(self, request):
-        company = _company_for(request, "sales.invoice.view")
+        company = _company_for(request, "sales.invoice.view", any_branch=True)
         _, as_of = _range(request)
         return Response(customer_balances(company, as_of))
 
@@ -219,7 +227,7 @@ class BestSellersView(ReportView):
 
     @extend_schema(parameters=[COMPANY, DATE_FROM, DATE_TO])
     def get(self, request):
-        company = _company_for(request, "reports.dashboard.view")
+        company = _company_for(request, "reports.dashboard.view", any_branch=True)
         date_from, date_to = _range(request)
         return Response(best_sellers(company, date_from, date_to, _dashboard_scope(request)))
 
@@ -234,7 +242,7 @@ class ProductMovementView(ReportView):
         parameters=[COMPANY, OpenApiParameter("days", int), OpenApiParameter("limit", int)]
     )
     def get(self, request):
-        company = _company_for(request, "reports.dashboard.view")
+        company = _company_for(request, "reports.dashboard.view", any_branch=True)
         try:
             days = min(max(int(request.query_params.get("days") or 30), 1), 365)
             limit = min(max(int(request.query_params.get("limit") or 50), 1), 200)
@@ -304,7 +312,7 @@ class TradeCalendarView(ReportView):
         ]
     )
     def get(self, request):
-        company = _company_for(request, "reports.dashboard.view")
+        company = _company_for(request, "reports.dashboard.view", any_branch=True)
         kind = "purchase" if request.query_params.get("kind") == "purchase" else "sale"
         year, month = _year_month(request)
         return Response(trade_calendar(company, kind, year, month, _dashboard_scope(request)))
@@ -315,7 +323,9 @@ class WarehouseStockView(ReportView):
 
     @extend_schema(parameters=[COMPANY])
     def get(self, request):
-        return Response(warehouse_stock(_company_for(request, "inventory.report.view")))
+        return Response(
+            warehouse_stock(_company_for(request, "inventory.report.view", any_branch=True))
+        )
 
 
 class SalesTargetsView(ReportView):
@@ -325,7 +335,7 @@ class SalesTargetsView(ReportView):
         parameters=[COMPANY, OpenApiParameter("year", int), OpenApiParameter("month", int)]
     )
     def get(self, request):
-        company = _company_for(request, "reports.dashboard.view")
+        company = _company_for(request, "reports.dashboard.view", any_branch=True)
         year, month = _year_month(request, month_required=True)
         return Response(sales_targets(company, year, month))
 
@@ -341,6 +351,7 @@ class LegacyDocumentsView(ReportView):
             DATE_FROM,
             DATE_TO,
             OpenApiParameter("kind", str),
+            OpenApiParameter("warehouse", str),
             OpenApiParameter("search", str),
             OpenApiParameter("page", int),
         ]
@@ -348,11 +359,36 @@ class LegacyDocumentsView(ReportView):
     def get(self, request):
         from django.db.models import Count, Q, Sum
 
+        from apps.organization.models import Warehouse
+
         from .models import LegacyDocument
 
-        company = _company_for(request, "reports.legacy.view")
+        company = _company_for(request, "reports.legacy.view", any_branch=True)
         params = request.query_params
         base = LegacyDocument.objects.filter(company=company)
+        user = request.user
+        whole, branches = user.permission_scope("reports.legacy.view")
+        if not user.is_superuser and company.pk not in whole:
+            # Someone kept to their own showroom sees that showroom's history, as before the move.
+            names = Warehouse.objects.filter(company=company, branch__in=branches).values_list(
+                "name", flat=True
+            )
+            mine = Q(pk__in=[])
+            for name in names:
+                mine |= Q(warehouse__iexact=name) | Q(
+                    kind=LegacyDocument.Kind.TRANSFER, warehouse__icontains=name
+                )
+            base = base.filter(mine)
+        stores = [
+            {"name": row["warehouse"], "count": row["n"]}
+            for row in base.exclude(warehouse="")
+            .exclude(kind=LegacyDocument.Kind.TRANSFER)
+            .values("warehouse")
+            .annotate(n=Count("id"))
+            .order_by("-n")
+        ]
+        if params.get("warehouse"):
+            base = base.filter(warehouse=params["warehouse"])
         kinds = [
             {
                 "kind": row["kind"],
@@ -384,6 +420,7 @@ class LegacyDocumentsView(ReportView):
         return Response(
             {
                 "kinds": kinds,
+                "warehouses": stores,
                 "count": sums["n"],
                 "total": str(sums["total"] or 0),
                 "paid": str(sums["paid"] or 0),

@@ -349,3 +349,78 @@ def test_fast_and_slow_sellers_and_asking_a_showroom(
     assert (
         admin_api.get(url, {"company": kuwait.id, "days": 7}).json()["alerts"][0]["asked"] is True
     )
+
+
+def test_previous_system_keeps_a_showroom_to_its_own_history(
+    api, make_role, make_user, kuwait, showroom1, warehouses
+):
+    from apps.reports.models import LegacyDocument
+
+    for number, store, kind in [
+        ("inv-1", "sr1", "sale"),
+        ("inv-2", "SR2", "sale"),
+        ("inv-3", "Main", "sale"),
+        ("tr-1", "Main → SR1", "transfer"),
+    ]:
+        LegacyDocument.objects.create(company=kuwait, kind=kind, number=number, warehouse=store)
+    role = make_role("seller", "reports.legacy.view")
+
+    api.force_authenticate(make_user((role, kuwait, showroom1)))
+    body = api.get("/api/v1/reports/legacy-documents/", {"company": kuwait.id}).json()
+    assert {row["number"] for row in body["results"]} == {"inv-1", "tr-1"}
+    assert body["warehouses"] == [{"name": "sr1", "count": 1}]
+
+    api.force_authenticate(make_user((role, kuwait, None)))
+    body = api.get("/api/v1/reports/legacy-documents/", {"company": kuwait.id}).json()
+    assert body["count"] == 4 and len(body["warehouses"]) == 3
+    body = api.get(
+        "/api/v1/reports/legacy-documents/", {"company": kuwait.id, "warehouse": "SR2"}
+    ).json()
+    assert [row["number"] for row in body["results"]] == ["inv-2"]
+
+
+def test_carried_over_debt_is_not_counted_as_sales(admin_api, kuwait, booked, customer, showroom1):
+    """What customers owed in the previous system is owed here too, but it is not a sale now."""
+    today = timezone.localdate()
+    query = {"company": kuwait.id}
+    calendar = {**query, "kind": "sale", "year": today.year, "month": today.month}
+    before = [
+        admin_api.get(f"{REPORTS}dashboard/", query).json(),
+        admin_api.get(f"{REPORTS}trade-calendar/", calendar).json(),
+    ]
+    owed_before = admin_api.get(f"{REPORTS}customer-balances/", query).json()
+
+    opening = Product.objects.create(
+        sku="OPENING-BALANCE",
+        name="Opening balance",
+        product_type="service",
+        category=ProductCategory.objects.first(),
+        uom=UnitOfMeasure.objects.get(code="PCS"),
+    )
+    old = Invoice.objects.create(
+        company=kuwait,
+        date=today,
+        due_date=today,
+        branch=showroom1,
+        customer=customer,
+        currency_id="KWD",
+        reference="inv-16",
+    )
+    line = InvoiceLine(invoice=old, product=opening, quantity=Decimal(1), unit_price=Decimal(500))
+    recompute(old, [line])
+    line.save()
+    old.save()
+    post_invoice(old)
+
+    after = [
+        admin_api.get(f"{REPORTS}dashboard/", query).json(),
+        admin_api.get(f"{REPORTS}trade-calendar/", calendar).json(),
+    ]
+    # (Profit moves here only because this test books the debt to income; the import books it
+    # to the opening balance account.)
+    for key in ("sales", "recent"):
+        assert after[0][key] == before[0][key], key
+    for period in ("today", "week", "month", "year"):
+        assert after[0]["periods"][period]["sale"] == before[0]["periods"][period]["sale"]
+    assert after[1] == before[1]
+    assert admin_api.get(f"{REPORTS}customer-balances/", query).json() != owed_before

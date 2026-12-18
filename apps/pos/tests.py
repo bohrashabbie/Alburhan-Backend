@@ -839,3 +839,34 @@ def test_a_store_cannot_go_below_zero_while_another_store_has_the_goods(
     )
     assert response.status_code == 400
     assert qty(warehouses["kw_sr1"], downlight) == Decimal(20)
+
+
+def test_till_takes_the_price_the_salesperson_types(
+    api, make_role, make_user, kuwait, showroom1, register, downlight
+):
+    """Prices are agreed at the counter, and a product listed at zero needs one typed."""
+    from apps.catalog.models import PriceListItem
+
+    salesman = make_role("salesman", "pos.register.view", "pos.sale.create")
+    api.force_authenticate(make_user((salesman, kuwait, showroom1)))
+
+    def sell(**line):
+        return api.post(
+            f"{SALES}checkout/",
+            {
+                "register": register.id,
+                "lines": [{"product": downlight.id, "quantity": "2", **line}],
+                "payments": [{"method": "cash", "amount": "50"}],
+            },
+            format="json",
+        )
+
+    typed = sell(unit_price="7.250")
+    assert typed.status_code == 201, typed.json()
+    assert typed.json()["lines"][0]["unit_price"] == "7.250"
+    assert Decimal(typed.json()["total"]) == Decimal("14.500")
+
+    PriceListItem.objects.filter(product=downlight).update(unit_price=0)
+    unpriced = sell()
+    assert unpriced.status_code == 400 and "type the price" in str(unpriced.json())
+    assert sell(unit_price="3").status_code == 201

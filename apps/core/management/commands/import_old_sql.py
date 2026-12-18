@@ -321,8 +321,9 @@ class Command(BaseCommand):
                 unit_price=price,
                 **self.audit,
             )
+            # A product with no price is listed at zero, so the till shows it and the
+            # salesperson types the price, as in the previous system.
             for sku, price in prices.items()
-            if price > 0
         ]
         PriceListItem.objects.bulk_create(items, batch_size=1000)
         self.report[f"prices in {price_list.name}"] = len(items)
