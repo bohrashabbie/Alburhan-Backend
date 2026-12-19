@@ -331,6 +331,45 @@ class DeliveryLine(models.Model):
         return f"{self.invoice_line_id} × {self.quantity}"
 
 
+class LooseDeliveryNote(CompanyScopedModel):
+    """A delivery note written without an invoice, as the previous system's "New delivery note
+    (no invoice)": the customer, the store and the products are typed in and it is printed for
+    the driver and the customer to sign. It is a paper: no sale, stock or accounts are booked."""
+
+    number = models.CharField(max_length=40, blank=True, db_index=True)
+    date = models.DateField(db_index=True)
+    reference = models.CharField(max_length=100, blank=True)
+    branch = models.ForeignKey("organization.Branch", on_delete=models.PROTECT, related_name="+")
+    warehouse = models.ForeignKey(
+        "organization.Warehouse", on_delete=models.PROTECT, related_name="+"
+    )
+    customer = models.ForeignKey("partners.Customer", on_delete=models.PROTECT, related_name="+")
+    attention_to = models.CharField(max_length=150, blank=True)
+    project = models.CharField(max_length=150, blank=True)
+    address = models.TextField(blank=True)
+    notes = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-date", "-id"]
+
+    def __str__(self):
+        return self.number
+
+
+class LooseDeliveryLine(models.Model):
+    delivery = models.ForeignKey(LooseDeliveryNote, on_delete=models.CASCADE, related_name="lines")
+    product = models.ForeignKey("catalog.Product", on_delete=models.PROTECT, related_name="+")
+    description = models.CharField(max_length=255, blank=True)
+    quantity = QuantityField()
+    sequence = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ["sequence", "id"]
+
+    def __str__(self):
+        return f"{self.product_id} × {self.quantity}"
+
+
 class Receipt(CompanyScopedModel):
     """Money received from a customer, allocated to invoices. Anything unallocated is held as a
     customer advance (down payment) and can be allocated to invoices later."""

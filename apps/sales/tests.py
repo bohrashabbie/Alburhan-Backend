@@ -799,7 +799,9 @@ def test_quotation_downloads_as_excel_in_the_house_layout(
     assert response["Content-Disposition"].endswith('.xlsx"')
     sheet = load_workbook(BytesIO(response.content)).active
     cells = {cell.value for row in sheet.iter_rows() for cell in row if cell.value}
-    assert {"QUOTATION", "Client", "Product Code/No.", "MS-DL-10W", "Terms & Condition"} <= cells
+    # The customer sees the model (the product's name), not the shop's stock code.
+    assert {"QUOTATION", "Client", "Model No.", "Downlight 10W", "Terms & Condition"} <= cells
+    assert "MS-DL-10W" not in cells
     assert "DISCOUNT GIVEN 10% (KD)" in cells
     assert "THIRTY DINARS & SIX HUNDRED FILS ONLY" in cells  # 4 × 8.500 − 10%
 
@@ -1109,3 +1111,53 @@ def test_invoice_discount_shipping_and_staff_note_are_kept_and_edited(
     )
     assert dummy.status_code == 201, dummy.json()
     assert dummy.json()["total"] == "16.999" and len(dummy.json()["lines"]) == 3
+
+
+def test_a_sent_quotation_is_still_edited(admin_api, kuwait, books, showroom1, customer, downlight):
+    payload = invoice_payload(kuwait, showroom1, customer, [line(downlight, "2", "5")])
+    quotation = admin_api.post(QT, payload, format="json").json()
+    assert admin_api.post(f"{QT}{quotation['id']}/send/").status_code == 200
+    changed = admin_api.patch(
+        f"{QT}{quotation['id']}/", {"lines": [line(downlight, "3", "5")]}, format="json"
+    )
+    assert changed.status_code == 200, changed.json()
+    assert changed.json()["total"] == "15.000" and changed.json()["status"] == "sent"
+    assert admin_api.post(f"{QT}{quotation['id']}/cancel/").status_code == 200
+    refused = admin_api.patch(
+        f"{QT}{quotation['id']}/", {"lines": [line(downlight, "1", "5")]}, format="json"
+    )
+    assert refused.status_code == 400
+
+
+def test_delivery_note_without_an_invoice(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    """As the previous system's "New delivery note (no invoice)": products are typed in and it
+    prints; stock is not touched."""
+    url = "/api/v1/sales/loose-deliveries/"
+    made = admin_api.post(
+        url,
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "branch": showroom1.id,
+            "warehouse": stocked.id,
+            "customer": customer.id,
+            "attention_to": "Mr Murtaza",
+            "project": "STC",
+            "lines": [{"product": downlight.id, "quantity": "24"}],
+        },
+        format="json",
+    )
+    assert made.status_code == 201, made.json()
+    body = made.json()
+    assert body["number"] and body["lines"][0]["sku"] == downlight.sku
+    assert qty(stocked, downlight) == 50
+    changed = admin_api.patch(
+        f"{url}{body['id']}/",
+        {"lines": [{"product": downlight.id, "quantity": "30"}]},
+        format="json",
+    )
+    assert changed.status_code == 200 and changed.json()["lines"][0]["quantity"].startswith("30")
+    assert admin_api.get(url, {"company": kuwait.id, "search": "STC"}).json()["count"] == 1
+    assert admin_api.delete(f"{url}{body['id']}/").status_code == 204

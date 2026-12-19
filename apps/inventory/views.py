@@ -165,6 +165,9 @@ class TransferViewSet(CompanyScopedModelViewSet):
         "manual_product": "inventory.transfer.create",
     }
     branch_lookup = ("from_warehouse__branch", "to_warehouse__branch")
+    # As on the previous system, a showroom moves stock between any two stores of the company:
+    # holding the transfer permission for one branch is enough.
+    branch_roles_cover_company = True
     filterset_fields = ["company", "from_warehouse", "to_warehouse", "status"]
     search_fields = ["number", "note", "lines__product__sku"]
     distinct_scope = True
@@ -178,13 +181,17 @@ class TransferViewSet(CompanyScopedModelViewSet):
             raise ValidationError({"detail": "A transfer that has been sent can't be deleted."})
         super().perform_destroy(instance)
 
+    def _may(self, code, company_id) -> bool:
+        from apps.access.services import companies_with
+
+        user = self.request.user
+        return user.is_superuser or company_id in companies_with(user, code)
+
     # Named `send` because `dispatch` is Django's request entry point.
     @action(detail=True, methods=["post"], url_path="dispatch")
     def send(self, request, pk=None):
         transfer = self.get_object()
-        if not request.user.has_erp_permission(
-            "inventory.transfer.dispatch", transfer.company_id, transfer.from_warehouse.branch_id
-        ):
+        if not self._may("inventory.transfer.dispatch", transfer.company_id):
             raise PermissionDenied("You can't send stock from that warehouse.")
         try:
             dispatch_transfer(transfer, request.user)
@@ -196,9 +203,7 @@ class TransferViewSet(CompanyScopedModelViewSet):
     @action(detail=True, methods=["post"])
     def receive(self, request, pk=None):
         transfer = self.get_object()
-        if not request.user.has_erp_permission(
-            "inventory.transfer.receive", transfer.company_id, transfer.to_warehouse.branch_id
-        ):
+        if not self._may("inventory.transfer.receive", transfer.company_id):
             raise PermissionDenied("You can't receive stock into that warehouse.")
         data = serializers.ReceiveSerializer(data=request.data)
         data.is_valid(raise_exception=True)
@@ -256,9 +261,7 @@ class TransferViewSet(CompanyScopedModelViewSet):
         data = serializers.ManualProductSerializer(data=request.data)
         data.is_valid(raise_exception=True)
         warehouse = data.validated_data["warehouse"]
-        if not request.user.has_erp_permission(
-            "inventory.transfer.create", warehouse.company_id, warehouse.branch_id
-        ):
+        if not self._may("inventory.transfer.create", warehouse.company_id):
             raise PermissionDenied("You can't send stock from that warehouse.")
         try:
             product, adjustment = register_manual_product(request.user, data.validated_data)

@@ -186,7 +186,7 @@ def build_quotation_xlsx(quotation) -> bytes:
     for cells, label in (
         ("A", "S.N."),
         ("B:C", "Product Image"),
-        ("D:E", "Product Code/No."),
+        ("D:E", "Model No."),
         ("F:I", "Product Description"),
         ("J", "Unit"),
         ("K", "Qty"),
@@ -227,13 +227,18 @@ def build_quotation_xlsx(quotation) -> bytes:
         row += 1
         serial += 1
         product = line.product
+        # The model number is the product's name (e.g. SD002-10W-W-3000K); the stock code is
+        # for the shop only and is not shown to the customer.
+        family_name = product.category.name if product.category_id else ""
         description = spec_text(product) or product.name
+        if description.strip() == product.name.strip() and family_name:
+            description = f"{family_name}\n{product.name}"
         remarks = line.description if line.description and line.description != product.name else ""
         put(f"A{row}", serial, font=Font(size=11), align="center")
         sheet.merge_cells(f"B{row}:C{row}")
         if photo is not None:
             _place(sheet, photo, f"B{row}")
-        merge(f"D{row}:E{row}", product.sku, align="center", wrap=True)
+        merge(f"D{row}:E{row}", product.name, align="center", wrap=True)
         merge(f"F{row}:I{row}", description, font=Font(size=10), wrap=True)
         put(
             f"J{row}",

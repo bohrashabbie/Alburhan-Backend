@@ -18,6 +18,8 @@ from .models import (
     DeliveryNote,
     Invoice,
     InvoiceLine,
+    LooseDeliveryLine,
+    LooseDeliveryNote,
     Quotation,
     QuotationLine,
     Receipt,
@@ -414,6 +416,18 @@ class QuotationSerializer(SalesDocumentSerializer):
     shipping = serializers.DecimalField(
         max_digits=18, decimal_places=3, required=False, min_value=ZERO, write_only=True
     )
+
+    def _check_editable(self):
+        """A quotation books nothing, so it is corrected until it is invoiced or cancelled."""
+        doc = self.instance
+        if doc and doc.status not in ("draft", "sent", "accepted"):
+            raise serializers.ValidationError(
+                "A quotation that is invoiced or cancelled can't be changed."
+            )
+        if doc and doc.frozen_warehouse_id and "lines" in self.initial_data:
+            raise serializers.ValidationError(
+                "Stock is held for this quotation. Release the stock, then change it."
+            )
 
     def _terms(self, validated_data):
         self._kind = validated_data.pop("order_discount_type", "flat")
@@ -958,3 +972,115 @@ class DeliveryScheduleSerializer(serializers.ModelSerializer):
 
 class FreezeSerializer(serializers.Serializer):
     warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
+
+
+# --- Delivery notes without an invoice ----------------------------------------------------------
+
+
+class LooseDeliveryLineSerializer(serializers.ModelSerializer):
+    sku = serializers.CharField(source="product.sku", read_only=True)
+    product_name = serializers.CharField(source="product.name", read_only=True)
+    uom = serializers.CharField(source="product.uom.code", read_only=True)
+    category_name = serializers.CharField(
+        source="product.category.name", read_only=True, default=None
+    )
+
+    class Meta:
+        model = LooseDeliveryLine
+        fields = [
+            "id",
+            "product",
+            "sku",
+            "product_name",
+            "uom",
+            "category_name",
+            "description",
+            "quantity",
+        ]
+        read_only_fields = ["id"]
+
+
+class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
+    lines = LooseDeliveryLineSerializer(many=True)
+    customer_name = serializers.CharField(source="customer.name", read_only=True)
+    customer_phone = serializers.SerializerMethodField()
+    warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
+    branch_name = serializers.CharField(source="branch.name", read_only=True)
+    prepared_by_name = serializers.SerializerMethodField()
+
+    def get_customer_phone(self, note) -> str:
+        return note.customer.mobile or note.customer.phone or ""
+
+    def get_prepared_by_name(self, note) -> str | None:
+        user = note.created_by
+        return (user.get_full_name() or user.username) if user else None
+
+    class Meta:
+        model = LooseDeliveryNote
+        fields = [
+            "id",
+            "company",
+            "number",
+            "date",
+            "reference",
+            "branch",
+            "branch_name",
+            "warehouse",
+            "warehouse_name",
+            "customer",
+            "customer_name",
+            "customer_phone",
+            "attention_to",
+            "project",
+            "address",
+            "notes",
+            "prepared_by_name",
+            "lines",
+            *AUDIT_FIELDS,
+        ]
+        read_only_fields = ["number", *AUDIT_FIELDS]
+
+    def validate(self, attrs):
+        get = lambda name: attrs.get(name, getattr(self.instance, name, None))  # noqa: E731
+        company = get("company")
+        for field in ("branch", "warehouse", "customer"):
+            _same_company(get(field), company, field)
+        lines = attrs.get("lines")
+        if lines is not None and not lines:
+            raise serializers.ValidationError({"lines": "Add at least one product."})
+        for number, line in enumerate(lines or [], start=1):
+            if line["quantity"] <= 0:
+                raise serializers.ValidationError(
+                    {"lines": f"Line {number}: quantity must be positive."}
+                )
+        return attrs
+
+    def _save_lines(self, note, lines):
+        note.lines.all().delete()
+        LooseDeliveryLine.objects.bulk_create(
+            [
+                LooseDeliveryLine(delivery=note, sequence=index, **line)
+                for index, line in enumerate(lines)
+            ]
+        )
+
+    @transaction.atomic
+    def create(self, validated_data):
+        from apps.organization.services import next_document_number
+
+        lines = validated_data.pop("lines", [])
+        validated_data["number"] = next_document_number(
+            validated_data["company"], "DNN", validated_data["date"]
+        )
+        note = super().create(validated_data)
+        self._save_lines(note, lines)
+        return note
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        lines = validated_data.pop("lines", None)
+        validated_data.pop("company", None)
+        note = super().update(instance, validated_data)
+        if lines is not None:
+            self._save_lines(note, lines)
+        return note

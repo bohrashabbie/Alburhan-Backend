@@ -27,6 +27,8 @@ from .models import (
     DeliveryNote,
     Invoice,
     InvoiceLine,
+    LooseDeliveryLine,
+    LooseDeliveryNote,
     Quotation,
     QuotationLine,
     Receipt,
@@ -399,6 +401,7 @@ class InvoiceViewSet(BranchDocumentViewSet):
         "cancel": "sales.invoice.cancel",
         "everything": "sales.invoice.view",
         "amend": "sales.invoice.update",
+        "arabic_names": "sales.invoice.view",
         "remove": "sales.invoice.delete",
         "old": "sales.invoice.view",
     }
@@ -581,6 +584,26 @@ class InvoiceViewSet(BranchDocumentViewSet):
             _raise(exc)
         return Response(self._fresh(pk))
 
+    @action(detail=False, methods=["get"], url_path="arabic-names")
+    def arabic_names(self, request):
+        """For the Arabic print of an old invoice: the Arabic name and family of each product
+        code (?codes=a,b,c), where the catalogue has them."""
+        from apps.catalog.models import Product
+
+        codes = [code.strip() for code in request.query_params.get("codes", "").split(",")]
+        rows = Product.objects.filter(sku__in=[c for c in codes if c][:300]).select_related(
+            "category"
+        )
+        return Response(
+            {
+                row.sku: {
+                    "name_ar": row.name_ar,
+                    "category_name_ar": row.category.name_ar if row.category_id else "",
+                }
+                for row in rows
+            }
+        )
+
     @action(detail=True, methods=["patch"])
     def amend(self, request, pk=None):
         """Change a posted invoice in place, as the previous system allowed: its goods come
@@ -743,6 +766,37 @@ class DeliveryViewSet(CompanyScopedModelViewSet):
         data.is_valid(raise_exception=True)
         data.save(updated_by=request.user)
         return Response(self.get_serializer(self.get_queryset().get(pk=pk)).data)
+
+
+class LooseDeliveryViewSet(CompanyScopedModelViewSet):
+    """Delivery notes written without an invoice (the previous system's "New delivery note (no
+    invoice)"). A paper for the driver and the customer: nothing is booked."""
+
+    queryset = LooseDeliveryNote.objects.select_related(
+        "customer", "warehouse", "branch", "created_by"
+    ).prefetch_related(
+        Prefetch(
+            "lines",
+            queryset=LooseDeliveryLine.objects.select_related(
+                "product", "product__uom", "product__category"
+            ),
+        )
+    )
+    serializer_class = serializers.LooseDeliveryNoteSerializer
+    permission_resource = "sales.delivery"
+    branch_lookup = "branch"
+    branch_field = "branch"
+    filterset_fields = ["company", "warehouse", "branch", "customer"]
+    ordering_fields = ["date", "number", "created_at"]
+    search_fields = [
+        "number",
+        "reference",
+        "customer__name",
+        "customer__mobile",
+        "customer__phone",
+        "attention_to",
+        "project",
+    ]
 
 
 class ReceiptFilter(DateRangeFilter):
