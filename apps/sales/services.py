@@ -451,13 +451,144 @@ def delivery_status(invoice: Invoice) -> str:
 # --- Changing or deleting a posted invoice -------------------------------------------------------
 
 
+def _return_moves(company, note, user, why: str) -> None:
+    """Put back what is still out on a delivery note, into the store it left and at the cost it
+    left at: its issues less anything already taken back (a note can be issued more than once)."""
+    out: dict[tuple, list] = {}
+    for row in StockMove.objects.filter(
+        source_type=note._meta.label_lower, source_id=note.pk
+    ).select_related("warehouse", "product", "product__uom"):
+        entry = out.setdefault((row.warehouse_id, row.product_id, row.status), [row, ZERO, ZERO])
+        entry[1] += row.quantity
+        entry[2] += row.value
+    for first, quantity, value in out.values():
+        if quantity >= 0:
+            continue
+        try:
+            move(
+                company,
+                first.warehouse,
+                first.product,
+                first.status,
+                -quantity,
+                on_date=note.date,
+                move_type=StockMove.MoveType.RECEIPT,
+                affects_cost=True,
+                unit_cost=value / quantity,
+                reference=note.number,
+                source=note,
+                note=why,
+                user=user,
+            )
+        except StockError as exc:
+            raise SalesError(exc.message, exc.field) from exc
+
+
+@transaction.atomic
+def remove_delivery(note: DeliveryNote, user=None) -> None:
+    """Delete an invoice's delivery note. One that was delivered gives its goods back to the
+    store first, its cost entry is reversed and the invoice shows them as not delivered."""
+    from apps.accounting.services import reverse_entry
+
+    note = DeliveryNote.objects.select_for_update().select_related("company").get(pk=note.pk)
+    if note.status == DeliveryNote.Status.POSTED:
+        why = f"Delivery note {note.number} deleted"
+        for line in note.lines.select_related("invoice_line", "invoice_line__product"):
+            invoice_line = InvoiceLine.objects.select_for_update().get(pk=line.invoice_line_id)
+            left = invoice_line.delivered_quantity - line.quantity
+            if left < invoice_line.returned_quantity:
+                raise SalesError(
+                    f"{invoice_line.product.sku} from this delivery was returned by the customer;"
+                    " the note can't be deleted."
+                )
+            invoice_line.delivered_quantity = max(left, ZERO)
+            invoice_line.save(update_fields=["delivered_quantity"])
+        _return_moves(note.company, note, user, why)
+        if note.journal_entry_id:
+            try:
+                reverse_entry(note.journal_entry, note.date, user, why)
+            except PostingError as exc:
+                raise SalesError(exc.message) from exc
+    note.delete()
+
+
+@transaction.atomic
+def issue_loose_delivery(note, user=None) -> None:
+    """A delivery note without an invoice takes its goods out of the store, at average cost. No
+    invoice is made and no sale is counted; the store may go below zero, as at the till."""
+    cost_total = ZERO
+    for line in note.lines.select_related("product", "product__uom"):
+        if line.product.product_type != Product.ProductType.STOCK:
+            continue
+        try:
+            stock_move = move(
+                note.company,
+                note.warehouse,
+                line.product,
+                StockStatus.AVAILABLE,
+                -line.quantity,
+                on_date=note.date,
+                move_type=StockMove.MoveType.ISSUE,
+                affects_cost=True,
+                reference=note.number,
+                source=note,
+                user=user,
+                allow_negative=True,
+            )
+        except StockError as exc:
+            raise SalesError(exc.message, exc.field) from exc
+        cost_total += -stock_move.value
+    if cost_total > 0:
+        accounts = _accounts(note.company)
+        if accounts.cost_of_sales is None or accounts.inventory is None:
+            raise SalesError(
+                "Choose the inventory and cost of goods sold accounts under Accounts → Default accounts."
+            )
+        note.journal_entry = _post(
+            note.company,
+            "JV",
+            note.date,
+            [
+                LineSpec(
+                    accounts.cost_of_sales,
+                    debit=cost_total,
+                    branch=note.branch,
+                    description=note.number,
+                ),
+                LineSpec(accounts.inventory, credit=cost_total, description=note.number),
+            ],
+            f"Delivery {note.number} · no invoice",
+            note.number,
+            note,
+            None,
+            None,
+            user,
+        )
+        note.save(update_fields=["journal_entry"])
+
+
+@transaction.atomic
+def take_back_loose_delivery(note, user=None, why: str = "") -> None:
+    """Undo `issue_loose_delivery`: the goods are back in the store and the cost entry reversed."""
+    from apps.accounting.services import reverse_entry
+
+    why = why or f"Delivery note {note.number} deleted"
+    _return_moves(note.company, note, user, why)
+    if note.journal_entry_id:
+        try:
+            reverse_entry(note.journal_entry, note.date, user, why)
+        except PostingError as exc:
+            raise SalesError(exc.message) from exc
+        note.journal_entry = None
+        note.save(update_fields=["journal_entry"])
+
+
 def _take_back_deliveries(invoice: Invoice, user, why: str) -> list[tuple[DeliveryNote, dict]]:
     """Undo the posted deliveries of an invoice: the goods go back into the store they left, at
     the cost they left at, and each delivery's cost entry is reversed. The delivery notes are
     left empty and unposted, to be issued again or removed. [(note, {product id: quantity})]"""
     from apps.accounting.services import reverse_entry
 
-    Move = StockMove
     taken = []
     notes = invoice.deliveries.filter(status=DeliveryNote.Status.POSTED).order_by("date", "id")
     for note in notes.select_related("warehouse"):
@@ -465,38 +596,7 @@ def _take_back_deliveries(invoice: Invoice, user, why: str) -> list[tuple[Delive
         for line in note.lines.select_related("invoice_line"):
             product_id = line.invoice_line.product_id
             quantities[product_id] = quantities.get(product_id, ZERO) + line.quantity
-        # What is still out on this note: its issues less anything already taken back (an
-        # invoice changed twice re-issues the same note).
-        out: dict[tuple, list] = {}
-        for row in Move.objects.filter(
-            source_type=note._meta.label_lower, source_id=note.pk
-        ).select_related("warehouse", "product", "product__uom"):
-            entry = out.setdefault(
-                (row.warehouse_id, row.product_id, row.status), [row, ZERO, ZERO]
-            )
-            entry[1] += row.quantity
-            entry[2] += row.value
-        for first, quantity, value in out.values():
-            if quantity >= 0:
-                continue
-            try:
-                move(
-                    invoice.company,
-                    first.warehouse,
-                    first.product,
-                    first.status,
-                    -quantity,
-                    on_date=note.date,
-                    move_type=Move.MoveType.RECEIPT,
-                    affects_cost=True,
-                    unit_cost=value / quantity,
-                    reference=note.number,
-                    source=note,
-                    note=why,
-                    user=user,
-                )
-            except StockError as exc:
-                raise SalesError(exc.message, exc.field) from exc
+        _return_moves(invoice.company, note, user, why)
         if note.journal_entry_id:
             try:
                 reverse_entry(note.journal_entry, note.date, user, f"{why}: {note.number}")

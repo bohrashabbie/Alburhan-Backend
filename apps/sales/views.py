@@ -742,9 +742,13 @@ class DeliveryViewSet(CompanyScopedModelViewSet):
         return invoice.branch if invoice else None
 
     def perform_destroy(self, instance):
-        if instance.status != DeliveryNote.Status.DRAFT:
-            raise ValidationError({"detail": "Posted delivery notes can't be deleted."})
-        super().perform_destroy(instance)
+        """A delivered note gives its goods back to the store before it goes."""
+        from .services import remove_delivery
+
+        try:
+            remove_delivery(instance, self.request.user)
+        except SalesError as exc:
+            _raise(exc)
 
     @action(detail=True, methods=["post"])
     def post(self, request, pk=None):
@@ -789,7 +793,7 @@ class LooseDeliveryViewSet(CompanyScopedModelViewSet):
     )
     serializer_class = serializers.LooseDeliveryNoteSerializer
     permission_resource = "sales.delivery"
-    action_permissions = {"all": "sales.delivery.view"}
+    action_permissions = {"all": "sales.delivery.view", "old": "sales.delivery.view"}
     branch_lookup = "branch"
     branch_field = "branch"
     filterset_fields = ["company", "warehouse", "branch", "customer"]
@@ -803,6 +807,35 @@ class LooseDeliveryViewSet(CompanyScopedModelViewSet):
         "attention_to",
         "project",
     ]
+
+    def perform_destroy(self, instance):
+        """The goods go back into the store, then the note is deleted."""
+        from .services import take_back_loose_delivery
+
+        try:
+            with transaction.atomic():
+                take_back_loose_delivery(instance, self.request.user)
+                instance.delete()
+        except SalesError as exc:
+            _raise(exc)
+
+    @action(detail=False, methods=["delete"], url_path=r"old/(?P<doc>\d+)")
+    def old(self, request, doc=None):
+        """Delete a delivery note of the previous system (administrators only). It is history:
+        stock and accounts are not touched."""
+        from apps.organization.models import Company
+        from apps.reports.models import LegacyDocument
+
+        company = Company.objects.filter(pk=request.query_params.get("company") or 0).first()
+        if company is None:
+            raise ValidationError({"company": "Choose the company."})
+        if not is_company_admin(request.user, company.pk):
+            raise PermissionDenied("Only an administrator can delete old delivery notes.")
+        document = LegacyDocument.objects.filter(company=company, kind="delivery", pk=doc).first()
+        if document is None:
+            raise NotFound()
+        document.delete()
+        return Response(status=204)
 
     @action(detail=False, methods=["get"], url_path="all")
     def all(self, request):

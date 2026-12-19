@@ -1064,9 +1064,15 @@ class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
             ]
         )
 
+    def _user(self):
+        request = self.context.get("request")
+        return getattr(request, "user", None)
+
     @transaction.atomic
     def create(self, validated_data):
         from apps.organization.services import next_document_number
+
+        from .services import SalesError, issue_loose_delivery
 
         lines = validated_data.pop("lines", [])
         validated_data["number"] = next_document_number(
@@ -1074,13 +1080,33 @@ class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
         )
         note = super().create(validated_data)
         self._save_lines(note, lines)
+        try:
+            issue_loose_delivery(note, self._user())
+        except SalesError as exc:
+            raise serializers.ValidationError({exc.field or "detail": exc.message}) from exc
         return note
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        from .services import SalesError, issue_loose_delivery, take_back_loose_delivery
+
         lines = validated_data.pop("lines", None)
         validated_data.pop("company", None)
-        note = super().update(instance, validated_data)
-        if lines is not None:
-            self._save_lines(note, lines)
+        # The goods come back as the note stood, then leave again as it now stands.
+        moved = lines is not None or any(
+            name in validated_data and validated_data[name] != getattr(instance, name)
+            for name in ("warehouse", "date")
+        )
+        try:
+            if moved:
+                take_back_loose_delivery(
+                    instance, self._user(), f"Delivery note {instance.number} changed"
+                )
+            note = super().update(instance, validated_data)
+            if lines is not None:
+                self._save_lines(note, lines)
+            if moved:
+                issue_loose_delivery(note, self._user())
+        except SalesError as exc:
+            raise serializers.ValidationError({exc.field or "detail": exc.message}) from exc
         return note

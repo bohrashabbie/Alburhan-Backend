@@ -1133,7 +1133,7 @@ def test_delivery_note_without_an_invoice(
     admin_api, kuwait, stocked, showroom1, customer, downlight
 ):
     """As the previous system's "New delivery note (no invoice)": products are typed in and it
-    prints; stock is not touched."""
+    prints. The goods leave the store, no invoice is made, and deleting the note puts them back."""
     url = "/api/v1/sales/loose-deliveries/"
     made = admin_api.post(
         url,
@@ -1152,15 +1152,68 @@ def test_delivery_note_without_an_invoice(
     assert made.status_code == 201, made.json()
     body = made.json()
     assert body["number"] and body["lines"][0]["sku"] == downlight.sku
-    assert qty(stocked, downlight) == 50
+    assert qty(stocked, downlight) == 26
+    assert admin_api.get(INV, {"company": kuwait.id}).json()["count"] == 0
     changed = admin_api.patch(
         f"{url}{body['id']}/",
         {"lines": [{"product": downlight.id, "quantity": "30"}]},
         format="json",
     )
     assert changed.status_code == 200 and changed.json()["lines"][0]["quantity"].startswith("30")
+    assert qty(stocked, downlight) == 20
     assert admin_api.get(url, {"company": kuwait.id, "search": "STC"}).json()["count"] == 1
     assert admin_api.delete(f"{url}{body['id']}/").status_code == 204
+    assert qty(stocked, downlight) == 50
+
+
+def test_two_products_on_a_delivery_note_without_an_invoice(
+    admin_api, kuwait, stocked, showroom1, customer, downlight, install_service
+):
+    made = admin_api.post(
+        "/api/v1/sales/loose-deliveries/",
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "branch": showroom1.id,
+            "warehouse": stocked.id,
+            "customer": customer.id,
+            "lines": [
+                {"product": downlight.id, "quantity": "2"},
+                {"product": install_service.id, "quantity": "1"},
+                {"product": downlight.id, "quantity": "3"},
+            ],
+        },
+        format="json",
+    )
+    assert made.status_code == 201, made.json()
+    assert [ln["quantity"][:1] for ln in made.json()["lines"]] == ["2", "1", "3"]
+    assert qty(stocked, downlight) == 45
+
+
+def test_deleting_a_delivered_note_puts_the_goods_back(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    invoice = post_invoice(
+        admin_api, kuwait, showroom1, customer, [line(downlight, "10", "5")], warehouse=stocked.id
+    )
+    note = admin_api.post(
+        DN,
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "invoice": invoice["id"],
+            "warehouse": stocked.id,
+            "lines": [{"invoice_line": invoice["lines"][0]["id"], "quantity": "6"}],
+        },
+        format="json",
+    ).json()
+    assert admin_api.post(f"{DN}{note['id']}/post/").status_code == 200
+    assert qty(stocked, downlight) == 44
+    assert admin_api.delete(f"{DN}{note['id']}/").status_code == 204
+    assert qty(stocked, downlight) == 50
+    refreshed = admin_api.get(f"{INV}{invoice['id']}/").json()
+    assert refreshed["delivery_status"] != "partial"
+    assert refreshed["lines"][0]["delivered_quantity"] == "0.0000"
 
 
 def test_every_delivery_note_in_one_list(
@@ -1203,3 +1256,34 @@ def test_every_delivery_note_in_one_list(
     assert (
         admin_api.get(url, {"company": kuwait.id, "date_from": "2026-01-01"}).json()["count"] == 1
     )
+
+
+def test_a_note_that_took_the_store_below_zero_is_deleted(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    """The store may go below zero on a delivery note, and deleting one of two such notes puts
+    its goods back although the store is still below zero."""
+    url = "/api/v1/sales/loose-deliveries/"
+    ids = []
+    for amount in ("40", "30", "30"):
+        made = admin_api.post(
+            url,
+            {
+                "company": kuwait.id,
+                "date": DAY,
+                "branch": showroom1.id,
+                "warehouse": stocked.id,
+                "customer": customer.id,
+                "lines": [{"product": downlight.id, "quantity": amount}],
+            },
+            format="json",
+        )
+        assert made.status_code == 201, made.json()
+        ids.append(made.json()["id"])
+    assert qty(stocked, downlight) == -50
+    assert admin_api.delete(f"{url}{ids[2]}/").status_code == 204
+    assert qty(stocked, downlight) == -20
+    assert admin_api.delete(f"{url}{ids[1]}/").status_code == 204
+    assert qty(stocked, downlight) == 10
+    assert admin_api.delete(f"{url}{ids[0]}/").status_code == 204
+    assert qty(stocked, downlight) == 50

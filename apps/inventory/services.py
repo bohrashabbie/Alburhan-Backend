@@ -84,7 +84,9 @@ def move(
         warehouse=warehouse, product=product, status=status, defaults={"company": company}
     )
     balance = StockBalance.objects.select_for_update().get(pk=balance.pk)
-    if balance.quantity + quantity < 0 and not (allow_negative and quantity < 0):
+    # Only taking goods out is refused; goods coming back into a store that stands below zero
+    # are always accepted, even when they do not bring it up to zero.
+    if quantity < 0 and balance.quantity + quantity < 0 and not allow_negative:
         label = StockStatus(status).label.lower()
         raise StockError(
             f"Not enough {product.sku} {label} in {warehouse.name}: {_qty(balance.quantity)} on hand.",

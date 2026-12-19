@@ -334,7 +334,8 @@ class DeliveryLine(models.Model):
 class LooseDeliveryNote(CompanyScopedModel):
     """A delivery note written without an invoice, as the previous system's "New delivery note
     (no invoice)": the customer, the store and the products are typed in and it is printed for
-    the driver and the customer to sign. It is a paper: no sale, stock or accounts are booked."""
+    the driver and the customer to sign. The goods leave the store's stock (and come back when
+    the note is deleted); it is not an invoice and counts in no sales figure."""
 
     number = models.CharField(max_length=40, blank=True, db_index=True)
     date = models.DateField(db_index=True)
@@ -348,6 +349,13 @@ class LooseDeliveryNote(CompanyScopedModel):
     project = models.CharField(max_length=150, blank=True)
     address = models.TextField(blank=True)
     notes = models.TextField(blank=True)
+    journal_entry = models.ForeignKey(
+        "accounting.JournalEntry",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
 
     class Meta:
         ordering = ["-date", "-id"]
