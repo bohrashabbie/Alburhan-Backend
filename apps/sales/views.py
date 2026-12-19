@@ -263,7 +263,11 @@ class InvoiceViewSet(BranchDocumentViewSet):
     )
     serializer_class = serializers.InvoiceSerializer
     permission_resource = "sales.invoice"
-    action_permissions = {"post": "sales.invoice.post", "cancel": "sales.invoice.cancel"}
+    action_permissions = {
+        "post": "sales.invoice.post",
+        "cancel": "sales.invoice.cancel",
+        "everything": "sales.invoice.view",
+    }
     filterset_class = InvoiceFilter
     search_fields = [
         "number",
@@ -274,6 +278,149 @@ class InvoiceViewSet(BranchDocumentViewSet):
         "customer__phone",
     ]
     ordering_fields = ["date", "number", "total", "due_date", "created_at"]
+
+    @extend_schema(responses=None)
+    @action(detail=False, methods=["get"], url_path="all")
+    def everything(self, request):
+        """One invoice list for the shop: this system's invoices and the previous system's
+        together, newest first, under the same search and filters.
+
+        A previous-system invoice that was still unpaid at the move has its debt carried here
+        on an opening invoice. The list shows the old invoice once (its own number, date and
+        products) with what is owed now, and `live_invoice` names the invoice that takes the
+        payment."""
+        from datetime import date as date_type
+
+        from django.db.models import DateField, F, IntegerField, Q, Value
+        from django.db.models.functions import Coalesce
+        from django.utils.dateparse import parse_date
+
+        from apps.organization.models import Company, Warehouse
+        from apps.reports.models import LegacyDocument
+        from apps.reports.services import OPENING_SKU
+
+        params = request.query_params
+        company = Company.objects.filter(pk=params.get("company") or 0).first()
+        if company is None:
+            raise ValidationError({"company": "Choose the company."})
+        user = request.user
+
+        # Debts carried over: old invoice number -> the invoice here that holds what is owed.
+        carried = {
+            row["reference"]: row
+            for row in Invoice.objects.filter(company=company, lines__product__sku=OPENING_SKU)
+            .exclude(status=Invoice.Status.CANCELLED)
+            .values("pk", "reference", "status", "total", "amount_paid", "amount_credited")
+        }
+        ours = self.filter_queryset(self.get_queryset()).exclude(lines__product__sku=OPENING_SKU)
+        new = Invoice.objects.filter(pk__in=ours.order_by().values("pk"))
+
+        old = LegacyDocument.objects.filter(company=company, kind=LegacyDocument.Kind.SALE)
+
+        def stores_of(branch_ids):
+            names = Warehouse.objects.filter(company=company, branch__in=branch_ids).values_list(
+                "name", flat=True
+            )
+            match = Q(pk__in=[])
+            for name in names:
+                match |= Q(warehouse__iexact=name)
+            return match
+
+        whole, branches = user.permission_scope("sales.invoice.view")
+        if not user.is_superuser and company.pk not in whole:
+            old = old.filter(stores_of(branches))
+        if (params.get("branch") or "").isdigit():
+            old = old.filter(stores_of([int(params["branch"])]))
+        if any(params.get(name) for name in ("customer", "salesperson", "project", "work_order")):
+            old = old.none()
+        term = (params.get("search") or "").strip()
+        if term:
+            old = old.filter(
+                Q(number__icontains=term)
+                | Q(party__icontains=term)
+                | Q(phone__icontains=term.replace(" ", ""))
+            )
+        if day := parse_date(params.get("date_from") or ""):
+            old = old.filter(date__gte=day)
+        if day := parse_date(params.get("date_to") or ""):
+            old = old.filter(date__lte=day)
+        if params.get("paid_by"):
+            old = old.filter(details__payments__icontains=params["paid_by"])
+        status_now = params.get("status")
+        if status_now:
+            unpaid = [ref for ref, row in carried.items() if row["status"] == "posted"]
+            partly = [ref for ref, row in carried.items() if row["status"] == "partially_paid"]
+            if status_now == "posted":
+                old = old.filter(number__in=unpaid)
+            elif status_now == "partially_paid":
+                old = old.filter(number__in=partly)
+            elif status_now == "paid":
+                old = old.exclude(number__in=unpaid + partly)
+            else:
+                old = old.none()
+
+        def keyed(queryset, rank, day):
+            return (
+                queryset.order_by()
+                .annotate(
+                    rank=Value(rank, output_field=IntegerField()),
+                    key=F("pk"),
+                    day=day,
+                )
+                .values("rank", "key", "day")
+            )
+
+        merged = keyed(new, 1, F("date")).union(
+            keyed(old, 0, Coalesce("date", Value(date_type(1900, 1, 1)), output_field=DateField())),
+            all=True,
+        )
+        total = merged.count()
+        try:
+            page = max(int(params.get("page") or 1), 1)
+            size = min(max(int(params.get("page_size") or 50), 1), 500)
+        except ValueError:
+            page, size = 1, 50
+        picked = list(merged.order_by("-day", "-rank", "-key")[(page - 1) * size : page * size])
+
+        new_ids = [row["key"] for row in picked if row["rank"] == 1]
+        old_ids = [row["key"] for row in picked if row["rank"] == 0]
+        invoices = {
+            row["id"]: {**row, "source": "new"}
+            for row in self.get_serializer(self.queryset.filter(pk__in=new_ids), many=True).data
+        }
+        documents = {}
+        for doc in LegacyDocument.objects.filter(pk__in=old_ids):
+            live = carried.get(doc.number)
+            paid, due, state = doc.paid or 0, doc.due or 0, "paid"
+            if live:
+                paid = (doc.paid or 0) + live["amount_paid"]
+                due = live["total"] - live["amount_paid"] - live["amount_credited"]
+                state = live["status"]
+            documents[doc.pk] = {
+                "source": "old",
+                # Minus, so an old invoice never shares an id with one of this system's.
+                "id": -doc.pk,
+                "number": doc.number,
+                "date": doc.date.isoformat() if doc.date else None,
+                "status": state,
+                "customer_name": doc.party,
+                "customer_phone": doc.phone,
+                "branch_name": doc.warehouse,
+                "currency": company.currency_id,
+                "total": str(doc.total or 0),
+                "amount_paid": str(paid),
+                "amount_due": str(due),
+                "amount_credited": "0",
+                "delivery_status": "",
+                "sale_status": doc.status,
+                "details": doc.details,
+                "live_invoice": live["pk"] if live else None,
+            }
+        results = [
+            invoices.get(row["key"]) if row["rank"] == 1 else documents.get(row["key"])
+            for row in picked
+        ]
+        return Response({"count": total, "results": [row for row in results if row]})
 
     def perform_destroy(self, instance):
         # Shop staff may hold "delete invoices" through an old role; only an administrator of

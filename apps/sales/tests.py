@@ -808,3 +808,87 @@ def test_quotation_downloads_as_excel_in_the_house_layout(
     assert {"QUOTATION", "Client", "Product Code/No.", "MS-DL-10W", "Terms & Condition"} <= cells
     assert "DISCOUNT GIVEN 10% (KD)" in cells
     assert "THIRTY DINARS & SIX HUNDRED FILS ONLY" in cells  # 4 × 8.500 − 10%
+
+
+def test_one_invoice_list_holds_old_and_new_invoices(
+    api,
+    admin_api,
+    make_role,
+    make_user,
+    kuwait,
+    books,
+    showroom1,
+    showroom2,
+    warehouses,
+    customer,
+    downlight,
+):
+    """The shop looks in one place: this system's invoices and the previous system's together."""
+    from apps.reports.models import LegacyDocument
+
+    ours = post_invoice(admin_api, kuwait, showroom1, customer, [line(downlight, "2")])
+    old = {"company": kuwait, "kind": "sale", "status": "Completed"}
+    LegacyDocument.objects.create(
+        **old,
+        number="inv-7",
+        date=date(2026, 1, 5),
+        party="Sara",
+        phone="98883330",
+        warehouse="SR1",
+        payment_status="Paid",
+        total=9,
+        paid=9,
+        due=0,
+        details={"payments": ["2026-01-05 Knet 9.000"]},
+    )
+    LegacyDocument.objects.create(
+        **old,
+        number="inv-8",
+        date=date(2026, 1, 6),
+        party="Ali",
+        phone="51617337",
+        warehouse="SR2",
+        payment_status="Pending",
+        total=20,
+        paid=5,
+        due=15,
+    )
+    # inv-8 was unpaid at the move: its 15 is owed on an opening invoice here.
+    opening = Product.objects.create(
+        sku="OPENING-BALANCE",
+        name="Opening balance",
+        product_type="service",
+        category=downlight.category,
+        uom=downlight.uom,
+    )
+    debt = post_invoice(
+        admin_api, kuwait, showroom2, customer, [line(opening, "1", "15.000")], reference="inv-8"
+    )
+
+    url, query = "/api/v1/sales/invoices/all/", {"company": kuwait.id}
+    body = admin_api.get(url, query).json()
+    assert body["count"] == 3
+    assert [row["number"] for row in body["results"]] == [ours["number"], "inv-8", "inv-7"]
+    carried = body["results"][1]
+    assert (carried["source"], carried["status"], carried["live_invoice"]) == (
+        "old",
+        "posted",
+        debt["id"],
+    )
+    assert Decimal(carried["amount_due"]) == 15 and Decimal(carried["amount_paid"]) == 5
+    assert body["results"][0]["source"] == "new" and body["results"][2]["status"] == "paid"
+
+    def numbers(**extra):
+        return [row["number"] for row in admin_api.get(url, {**query, **extra}).json()["results"]]
+
+    assert numbers(search="5161 7337") == ["inv-8"]
+    assert numbers(status="paid") == ["inv-7"]
+    assert numbers(status="posted") == [ours["number"], "inv-8"]
+    assert numbers(branch=showroom1.id) == [ours["number"], "inv-7"]
+    assert numbers(paid_by="knet") == ["inv-7"]
+    assert numbers(date_to="2026-01-05") == ["inv-7"]
+    assert numbers(page_size=1, page=2) == ["inv-8"]
+
+    seller = make_role("seller", "sales.invoice.view")
+    api.force_authenticate(make_user((seller, kuwait, showroom2)))
+    assert [row["number"] for row in api.get(url, query).json()["results"]] == ["inv-8"]
