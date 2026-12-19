@@ -400,6 +400,8 @@ class LegacyDocumentsView(ReportView):
         rows = base
         if params.get("kind"):
             rows = rows.filter(kind=params["kind"])
+        if params.get("payment_status"):
+            rows = rows.filter(payment_status__iexact=params["payment_status"])
         if params.get("search"):
             term = params["search"].strip()
             rows = rows.filter(

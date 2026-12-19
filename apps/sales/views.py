@@ -217,10 +217,18 @@ class InvoiceFilter(DateRangeFilter):
     open = django_filters.BooleanFilter(method="filter_open")
     # Posted and not cancelled, paid or not: what can still be delivered or returned.
     issued = django_filters.BooleanFilter(method="filter_issued")
+    # How it was paid: cash, knet, link, card…
+    paid_by = django_filters.CharFilter(method="filter_paid_by")
 
     class Meta:
         model = Invoice
         fields = ["company", "branch", "customer", "status", "salesperson", "project", "work_order"]
+
+    def filter_paid_by(self, queryset, name, value):
+        from .models import Receipt
+
+        paid = Receipt.objects.filter(method=value, status=Receipt.Status.POSTED)
+        return queryset.filter(allocations__receipt__in=paid).distinct()
 
     def filter_issued(self, queryset, name, value):
         issued = (Invoice.Status.POSTED, Invoice.Status.PARTIALLY_PAID, Invoice.Status.PAID)
