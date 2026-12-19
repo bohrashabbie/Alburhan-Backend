@@ -49,6 +49,78 @@ def _posted_lines(company: Company):
 # --- Dashboard ------------------------------------------------------------------------------------
 
 
+def _old_by_day(company: Company, since: date, until: date, branch_ids=None) -> dict:
+    """What the previous system recorded from `since` to `until`, day by day:
+    {"sale" | "sale_return" | "purchase" | "cost": {date: amount}}. The dashboard adds these to
+    this system's own figures, so "this month" and "this year" cover the time before the move.
+    `cost` is what the goods sold (less the goods returned) cost, at today's cost of each.
+    The old records only change when an administrator corrects one, so this is kept an hour."""
+    from django.core.cache import cache
+
+    from apps.organization.models import Warehouse
+
+    from .models import LegacyDocument
+
+    key = f"old-by-day2:{company.pk}:{since}:{until}:{','.join(map(str, sorted(branch_ids or [])))}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    docs = LegacyDocument.objects.filter(
+        company=company,
+        kind__in=("sale", "sale_return", "purchase"),
+        date__gte=since,
+        date__lte=until,
+    ).exclude(status__iexact="Sample invoice")
+    if branch_ids:
+        names = Warehouse.objects.filter(company=company, branch_id__in=branch_ids)
+        match = Q(pk__in=[])
+        for name in names.values_list("name", flat=True):
+            match |= Q(warehouse__iexact=name)
+        docs = docs.filter(match)
+    # A product's average cost here, else its usual purchase cost from the product list (KWD).
+    from apps.catalog.models import Product
+
+    costs = {}
+    if company.currency_id == "KWD":
+        costs = {
+            sku.upper(): cost
+            for sku, cost in Product.objects.filter(standard_cost__gt=0)
+            .values_list("sku", "standard_cost")
+            .iterator()
+        }
+    costs.update(
+        {
+            sku.upper(): cost
+            for sku, cost in ProductCost.objects.filter(company=company, average_cost__gt=0)
+            .values_list("product__sku", "average_cost")
+            .iterator()
+        }
+    )
+    out: dict = {"sale": {}, "sale_return": {}, "purchase": {}, "cost": {}}
+    for kind, day, total, details in docs.values_list(
+        "kind", "date", "total", "details"
+    ).iterator():
+        out[kind][day] = out[kind].get(day, ZERO) + (total or ZERO)
+        if kind == "purchase":
+            continue
+        sign = 1 if kind == "sale" else -1
+        for line in (details or {}).get("lines") or []:
+            try:
+                code = str(line[0]).split(" · ")[0].strip().upper()
+                quantity = Decimal(str(line[1] or 0))
+            except (ArithmeticError, IndexError, TypeError, ValueError):
+                continue
+            cost = costs.get(code)
+            if cost:
+                out["cost"][day] = out["cost"].get(day, ZERO) + sign * quantity * cost
+    cache.set(key, out, 3600)
+    return out
+
+
+def _old_sum(days: dict, start: date, end: date) -> Decimal:
+    return sum((amount for day, amount in days.items() if start <= day <= end), ZERO)
+
+
 def _sales(company: Company):
     """Booked invoices that are real sales. The unpaid invoices carried over from the previous
     system are what customers owe, not something sold now, so sales figures leave them out."""
@@ -74,6 +146,11 @@ def dashboard(company: Company, today: date | None = None, branch_ids=None) -> d
     today_amount, today_count = booked(today, today)
     month_amount, month_count = booked(month_start, today)
     prev_amount, _ = booked(prev_month_start, prev_month_end)
+    # The month the move happened in, and the one before, are partly in the previous system.
+    old_sales = _old_by_day(company, prev_month_start, today, branch_ids)["sale"]
+    today_amount += _old_sum(old_sales, today, today)
+    month_amount += _old_sum(old_sales, month_start, today)
+    prev_amount += _old_sum(old_sales, prev_month_start, prev_month_end)
     series_start = today - timedelta(days=29)
     daily = {
         row["date"].isoformat(): row["amount"]
@@ -259,12 +336,25 @@ def business_overview(company: Company, today: date, branch_ids=None) -> dict:
         F("debit_base") - F("credit_base"),
         "entry__date",
     )
+    # The previous system's sales, returns and purchases of the same days are added in, so the
+    # periods differ as they should: its profit is its sales less returns less the goods' cost.
+    old = _old_by_day(company, earliest, today, branch_ids)
+
+    def old_in(kind, key):
+        return _old_sum(old[kind], starts[key], today)
+
     periods = {
         key: {
-            "sale": money(sold[key]),
-            "sale_return": money(returned[key]),
-            "purchase": money(bought[key]),
-            "profit": money(income[key] - expense[key]),
+            "sale": money(sold[key] + old_in("sale", key)),
+            "sale_return": money(returned[key] + old_in("sale_return", key)),
+            "purchase": money(bought[key] + old_in("purchase", key)),
+            "profit": money(
+                income[key]
+                - expense[key]
+                + old_in("sale", key)
+                - old_in("sale_return", key)
+                - old_in("cost", key)
+            ),
         }
         for key in starts
     }
@@ -301,6 +391,10 @@ def business_overview(company: Company, today: date, branch_ids=None) -> dict:
 
     sold_by_month = monthly(invoices, BASE, year_start)
     bought_by_month = monthly(bills, BASE, year_start)
+    for kind, target in (("sale", sold_by_month), ("purchase", bought_by_month)):
+        for day, amount in old[kind].items():
+            if day >= year_start:
+                target[f"{day:%Y-%m}"] = target.get(f"{day:%Y-%m}", ZERO) + amount
     yearly = [
         {
             "month": f"{today.year}-{m:02d}",

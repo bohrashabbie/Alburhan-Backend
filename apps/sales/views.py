@@ -784,16 +784,21 @@ class LooseDeliveryViewSet(CompanyScopedModelViewSet):
     queryset = LooseDeliveryNote.objects.select_related(
         "customer", "warehouse", "branch", "created_by"
     ).prefetch_related(
+        "returns",
         Prefetch(
             "lines",
             queryset=LooseDeliveryLine.objects.select_related(
                 "product", "product__uom", "product__category"
             ),
-        )
+        ),
     )
     serializer_class = serializers.LooseDeliveryNoteSerializer
     permission_resource = "sales.delivery"
-    action_permissions = {"all": "sales.delivery.view", "old": "sales.delivery.view"}
+    action_permissions = {
+        "all": "sales.delivery.view",
+        "old": "sales.delivery.view",
+        "give_back": "sales.delivery.create",
+    }
     branch_lookup = "branch"
     branch_field = "branch"
     filterset_fields = ["company", "warehouse", "branch", "customer"]
@@ -818,6 +823,27 @@ class LooseDeliveryViewSet(CompanyScopedModelViewSet):
                 instance.delete()
         except SalesError as exc:
             _raise(exc)
+
+    @action(detail=True, methods=["post"], url_path="return")
+    def give_back(self, request, pk=None):
+        """Delivery note return: {date, quantities: {line id: quantity}, note}. The goods come
+        back into the store the note took them from."""
+        from .services import return_loose_delivery
+
+        note = self.get_object()
+        day = parse_date(str(request.data.get("date") or "")) or timezone.localdate()
+        quantities = request.data.get("quantities")
+        if not isinstance(quantities, dict):
+            raise ValidationError({"lines": "Enter at least one quantity to return."})
+        try:
+            return_loose_delivery(
+                note, quantities, day, request.user, str(request.data.get("note") or "")
+            )
+        except (ArithmeticError, ValueError) as exc:
+            raise ValidationError({"lines": "Give each quantity as a number."}) from exc
+        except SalesError as exc:
+            _raise(exc)
+        return Response(self.get_serializer(self.get_queryset().get(pk=pk)).data)
 
     @action(detail=False, methods=["delete"], url_path=r"old/(?P<doc>\d+)")
     def old(self, request, doc=None):

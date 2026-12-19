@@ -1287,3 +1287,44 @@ def test_a_note_that_took_the_store_below_zero_is_deleted(
     assert qty(stocked, downlight) == 10
     assert admin_api.delete(f"{url}{ids[0]}/").status_code == 204
     assert qty(stocked, downlight) == 50
+
+
+def test_delivery_note_return(admin_api, kuwait, stocked, showroom1, customer, downlight):
+    """Like a sale return, for a delivery note without an invoice: the goods come back, not more
+    than went out, and deleting the note afterwards puts back only what is still out."""
+    url = "/api/v1/sales/loose-deliveries/"
+    note = admin_api.post(
+        url,
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "branch": showroom1.id,
+            "warehouse": stocked.id,
+            "customer": customer.id,
+            "lines": [{"product": downlight.id, "quantity": "10"}],
+        },
+        format="json",
+    ).json()
+    line_id = note["lines"][0]["id"]
+    assert qty(stocked, downlight) == 40
+    back = admin_api.post(
+        f"{url}{note['id']}/return/",
+        {"date": DAY, "quantities": {str(line_id): "4"}, "note": "wrong colour"},
+        format="json",
+    )
+    assert back.status_code == 200, back.json()
+    assert back.json()["lines"][0]["returned_quantity"].startswith("4")
+    assert back.json()["returns"][0]["number"]
+    assert qty(stocked, downlight) == 44
+    too_many = admin_api.post(
+        f"{url}{note['id']}/return/", {"quantities": {str(line_id): "7"}}, format="json"
+    )
+    assert too_many.status_code == 400
+    changed = admin_api.patch(
+        f"{url}{note['id']}/",
+        {"lines": [{"product": downlight.id, "quantity": "1"}]},
+        format="json",
+    )
+    assert changed.status_code == 400
+    assert admin_api.delete(f"{url}{note['id']}/").status_code == 204
+    assert qty(stocked, downlight) == 50

@@ -996,8 +996,9 @@ class LooseDeliveryLineSerializer(serializers.ModelSerializer):
             "category_name",
             "description",
             "quantity",
+            "returned_quantity",
         ]
-        read_only_fields = ["id"]
+        read_only_fields = ["id", "returned_quantity"]
 
 
 class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
@@ -1007,6 +1008,7 @@ class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
     branch_name = serializers.CharField(source="branch.name", read_only=True)
     prepared_by_name = serializers.SerializerMethodField()
+    returns = serializers.SerializerMethodField()
 
     def get_customer_phone(self, note) -> str:
         return note.customer.mobile or note.customer.phone or ""
@@ -1014,6 +1016,12 @@ class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
     def get_prepared_by_name(self, note) -> str | None:
         user = note.created_by
         return (user.get_full_name() or user.username) if user else None
+
+    def get_returns(self, note) -> list[dict]:
+        return [
+            {"id": back.pk, "number": back.number, "date": back.date.isoformat(), "note": back.note}
+            for back in note.returns.all()
+        ]
 
     class Meta:
         model = LooseDeliveryNote
@@ -1035,6 +1043,7 @@ class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
             "address",
             "notes",
             "prepared_by_name",
+            "returns",
             "lines",
             *AUDIT_FIELDS,
         ]
@@ -1042,6 +1051,10 @@ class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
 
     def validate(self, attrs):
         get = lambda name: attrs.get(name, getattr(self.instance, name, None))  # noqa: E731
+        if self.instance and "lines" in attrs and self.instance.returns.exists():
+            raise serializers.ValidationError(
+                {"lines": "Goods of this note were returned; its products can't be changed."}
+            )
         company = get("company")
         for field in ("branch", "warehouse", "customer"):
             _same_company(get(field), company, field)
@@ -1092,6 +1105,9 @@ class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
 
         lines = validated_data.pop("lines", None)
         validated_data.pop("company", None)
+        if instance.returns.exists():  # the goods stay as they are; only the wording changes
+            validated_data.pop("warehouse", None)
+            validated_data.pop("date", None)
         # The goods come back as the note stood, then leave again as it now stands.
         moved = lines is not None or any(
             name in validated_data and validated_data[name] != getattr(instance, name)

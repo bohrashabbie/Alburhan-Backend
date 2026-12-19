@@ -318,7 +318,8 @@ def dispatch_transfer(transfer: StockTransfer, user=None) -> StockTransfer:
     lines = list(transfer.lines.select_related("product", "product__uom"))
     if not lines:
         raise StockError("Add at least one line.", "lines")
-    transfer.number = next_document_number(transfer.company, "TRF", transfer.date)
+    if not transfer.number:  # sent again after a change: it keeps its number
+        transfer.number = next_document_number(transfer.company, "TRF", transfer.date)
     for line in lines:
         free = available_quantity(transfer.from_warehouse, line.product) - reserved_quantity(
             transfer.from_warehouse, line.product
@@ -355,6 +356,54 @@ def dispatch_transfer(transfer: StockTransfer, user=None) -> StockTransfer:
         )
     transfer.status = StockTransfer.Status.IN_TRANSIT
     transfer.dispatched_at = timezone.now()
+    transfer.updated_by = user
+    transfer.save()
+    return transfer
+
+
+@transaction.atomic
+def undo_transfer(transfer: StockTransfer, user=None, why: str = "") -> StockTransfer:
+    """Take a sent or received transfer back: every quantity it moved returns to where it was
+    (out of the receiving store, back into the sending one) and it is a draft again under its
+    own number, to be changed and sent again, or deleted. Stores may go below zero here: what
+    was received may already be sold."""
+    transfer = (
+        StockTransfer.objects.select_for_update().select_related("company").get(pk=transfer.pk)
+    )
+    if transfer.status == StockTransfer.Status.DRAFT:
+        return transfer
+    why = why or f"Transfer {transfer.number} changed"
+    net: dict[tuple, list] = {}
+    for row in StockMove.objects.filter(
+        source_type=transfer._meta.label_lower, source_id=transfer.pk
+    ).select_related("warehouse", "product", "product__uom"):
+        entry = net.setdefault((row.warehouse_id, row.product_id, row.status), [row, ZERO])
+        entry[1] += row.quantity
+    # Goods go back into the sending store before they leave the receiving one.
+    for first, quantity in sorted(net.values(), key=lambda item: item[1]):
+        if quantity == 0:
+            continue
+        move(
+            transfer.company,
+            first.warehouse,
+            first.product,
+            first.status,
+            -quantity,
+            on_date=transfer.date,
+            move_type=(
+                StockMove.MoveType.TRANSFER_IN if quantity < 0 else StockMove.MoveType.TRANSFER_OUT
+            ),
+            affects_cost=False,
+            reference=transfer.number,
+            source=transfer,
+            note=why,
+            user=user,
+            allow_negative=True,
+        )
+    transfer.lines.update(received_quantity=ZERO)
+    transfer.status = StockTransfer.Status.DRAFT
+    transfer.dispatched_at = None
+    transfer.received_at = None
     transfer.updated_by = user
     transfer.save()
     return transfer

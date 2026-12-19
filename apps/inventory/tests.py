@@ -751,3 +751,32 @@ def test_adjustment_can_register_a_product_that_is_not_in_the_catalogue(
     product = Product.objects.get(pk=response.json()["product"]["id"])
     assert product.sku == "GARDEN-SPIKE-7W" and product.category_id == downlight.category_id
     assert not StockAdjustmentLine.objects.filter(product=product).exists()
+
+
+def test_received_transfer_is_changed_and_deleted(admin_api, kuwait, books, warehouses, downlight):
+    """Edit and Delete on the transfer list: the quantities go back, the change is sent (and
+    received) again under the same number; deleting puts everything back where it was."""
+    main, sr1 = warehouses["kw_main"], warehouses["kw_sr1"]
+    opening(admin_api, kuwait, main, downlight, 20, "2")
+    draft = transfer(admin_api, kuwait, main, sr1, downlight, 8)
+    sent = admin_api.post(f"{TRF}{draft['id']}/dispatch/").json()
+    admin_api.post(
+        f"{TRF}{draft['id']}/receive/",
+        {"date": DAY, "quantities": {str(sent["lines"][0]["id"]): "8"}},
+        format="json",
+    )
+    assert qty(main, downlight) == 12 and qty(sr1, downlight) == 8
+
+    changed = admin_api.patch(
+        f"{TRF}{draft['id']}/amend/",
+        {"lines": [{"product": downlight.id, "quantity": "5"}]},
+        format="json",
+    )
+    assert changed.status_code == 200, changed.json()
+    assert changed.json()["status"] == "received" and changed.json()["number"] == sent["number"]
+    assert qty(main, downlight) == 15 and qty(sr1, downlight) == 5
+    assert qty(sr1, downlight, "in_transit") == 0
+
+    assert admin_api.delete(f"{TRF}{draft['id']}/").status_code == 204
+    assert qty(main, downlight) == 20 and qty(sr1, downlight) == 0
+    assert ProductCost.objects.get(company=kuwait, product=downlight).value == Decimal("40.000")

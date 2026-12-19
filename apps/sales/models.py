@@ -369,6 +369,7 @@ class LooseDeliveryLine(models.Model):
     product = models.ForeignKey("catalog.Product", on_delete=models.PROTECT, related_name="+")
     description = models.CharField(max_length=255, blank=True)
     quantity = QuantityField()
+    returned_quantity = QuantityField(default=0)
     sequence = models.PositiveSmallIntegerField(default=0)
 
     class Meta:
@@ -376,6 +377,42 @@ class LooseDeliveryLine(models.Model):
 
     def __str__(self):
         return f"{self.product_id} × {self.quantity}"
+
+
+class LooseDeliveryReturn(CompanyScopedModel):
+    """Goods of a delivery note (one without an invoice) that came back: they return to the
+    store they left, like a sale return but with no invoice and no money."""
+
+    number = models.CharField(max_length=40, blank=True, db_index=True)
+    date = models.DateField(db_index=True)
+    delivery = models.ForeignKey(
+        LooseDeliveryNote, on_delete=models.CASCADE, related_name="returns"
+    )
+    note = models.TextField(blank=True)
+    journal_entry = models.ForeignKey(
+        "accounting.JournalEntry",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["date", "id"]
+
+    def __str__(self):
+        return self.number
+
+
+class LooseDeliveryReturnLine(models.Model):
+    delivery_return = models.ForeignKey(
+        LooseDeliveryReturn, on_delete=models.CASCADE, related_name="lines"
+    )
+    line = models.ForeignKey(LooseDeliveryLine, on_delete=models.CASCADE, related_name="returns")
+    quantity = QuantityField()
+
+    def __str__(self):
+        return f"{self.line_id} × {self.quantity}"
 
 
 class Receipt(CompanyScopedModel):

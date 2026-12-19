@@ -574,6 +574,14 @@ def take_back_loose_delivery(note, user=None, why: str = "") -> None:
 
     why = why or f"Delivery note {note.number} deleted"
     _return_moves(note.company, note, user, why)
+    # Returns already booked on the note are undone with it (their goods are part of the net).
+    for back in note.returns.exclude(journal_entry=None).select_related("journal_entry"):
+        try:
+            reverse_entry(back.journal_entry, back.date, user, why)
+        except PostingError as exc:
+            raise SalesError(exc.message) from exc
+    note.returns.all().delete()
+    note.lines.update(returned_quantity=ZERO)
     if note.journal_entry_id:
         try:
             reverse_entry(note.journal_entry, note.date, user, why)
@@ -581,6 +589,104 @@ def take_back_loose_delivery(note, user=None, why: str = "") -> None:
             raise SalesError(exc.message) from exc
         note.journal_entry = None
         note.save(update_fields=["journal_entry"])
+
+
+@transaction.atomic
+def return_loose_delivery(note, quantities: dict, on_date: date, user=None, text: str = ""):
+    """Delivery note return: goods of a note without an invoice come back into the store they
+    left, at the cost they left at. `quantities`: {line id: quantity coming back}."""
+    from .models import LooseDeliveryLine, LooseDeliveryReturn, LooseDeliveryReturnLine
+
+    lines = {
+        line.pk: line
+        for line in LooseDeliveryLine.objects.select_for_update()
+        .filter(delivery=note)
+        .select_related("product", "product__uom")
+    }
+    wanted = []
+    for line_id, quantity in quantities.items():
+        line = lines.get(int(line_id))
+        if line is None:
+            raise SalesError("Unknown line.", "lines")
+        quantity = Decimal(quantity)
+        if quantity == 0:
+            continue
+        left = line.quantity - line.returned_quantity
+        if quantity < 0 or quantity > left:
+            raise SalesError(f"{line.product.sku}: return between 0 and {_qty(left)}.", "lines")
+        wanted.append((line, quantity))
+    if not wanted:
+        raise SalesError("Enter at least one quantity to return.", "lines")
+    back = LooseDeliveryReturn.objects.create(
+        company=note.company,
+        number=next_document_number(note.company, "DNR", on_date),
+        date=on_date,
+        delivery=note,
+        note=text,
+        created_by=user,
+        updated_by=user,
+    )
+    cost_total = ZERO
+    for line, quantity in wanted:
+        LooseDeliveryReturnLine.objects.create(delivery_return=back, line=line, quantity=quantity)
+        line.returned_quantity += quantity
+        line.save(update_fields=["returned_quantity"])
+        if line.product.product_type != Product.ProductType.STOCK:
+            continue
+        # The cost these goods left at: this note's issues of the product.
+        issued = StockMove.objects.filter(
+            source_type=note._meta.label_lower,
+            source_id=note.pk,
+            product=line.product,
+            quantity__lt=0,
+        ).aggregate(quantity=Sum("quantity"), value=Sum("value"))
+        unit = issued["value"] / issued["quantity"] if issued["quantity"] else None
+        try:
+            # Booked against the note itself, so deleting the note later puts back only what
+            # is still out.
+            stock_move = move(
+                note.company,
+                note.warehouse,
+                line.product,
+                StockStatus.AVAILABLE,
+                quantity,
+                on_date=on_date,
+                move_type=StockMove.MoveType.RECEIPT,
+                affects_cost=True,
+                unit_cost=unit,
+                reference=back.number,
+                source=note,
+                note=f"Return of delivery note {note.number}",
+                user=user,
+            )
+        except StockError as exc:
+            raise SalesError(exc.message, exc.field) from exc
+        cost_total += stock_move.value
+    if cost_total > 0:
+        accounts = _accounts(note.company)
+        if accounts.cost_of_sales is not None and accounts.inventory is not None:
+            back.journal_entry = _post(
+                note.company,
+                "JV",
+                on_date,
+                [
+                    LineSpec(accounts.inventory, debit=cost_total, description=back.number),
+                    LineSpec(
+                        accounts.cost_of_sales,
+                        credit=cost_total,
+                        branch=note.branch,
+                        description=back.number,
+                    ),
+                ],
+                f"Return {back.number} · delivery note {note.number}",
+                back.number,
+                back,
+                None,
+                None,
+                user,
+            )
+            back.save(update_fields=["journal_entry"])
+    return back
 
 
 def _take_back_deliveries(invoice: Invoice, user, why: str) -> list[tuple[DeliveryNote, dict]]:

@@ -1,4 +1,5 @@
 import django_filters
+from django.db import transaction
 from django.db.models import Prefetch, Q
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, extend_schema
@@ -163,6 +164,7 @@ class TransferViewSet(CompanyScopedModelViewSet):
         "receive": "inventory.transfer.receive",
         "import_csv": "inventory.transfer.create",
         "manual_product": "inventory.transfer.create",
+        "amend": "inventory.transfer.update",
     }
     branch_lookup = ("from_warehouse__branch", "to_warehouse__branch")
     # As on the previous system, a showroom moves stock between any two stores of the company:
@@ -177,9 +179,43 @@ class TransferViewSet(CompanyScopedModelViewSet):
         return warehouse.branch if warehouse else None
 
     def perform_destroy(self, instance):
-        if instance.status != StockTransfer.Status.DRAFT:
-            raise ValidationError({"detail": "A transfer that has been sent can't be deleted."})
-        super().perform_destroy(instance)
+        """A sent or received transfer gives every quantity back first, then it is deleted."""
+        from .services import undo_transfer
+
+        try:
+            with transaction.atomic():
+                undo_transfer(instance, self.request.user, f"Transfer {instance.number} deleted")
+                instance.delete()
+        except StockError as exc:
+            _raise(exc)
+
+    @action(detail=True, methods=["patch"])
+    def amend(self, request, pk=None):
+        """Change a transfer that was already sent or received: its quantities go back, the
+        change is saved, and it is sent again under its own number. One that had been received
+        in full is received in full again; otherwise it waits in transit."""
+        from .services import undo_transfer
+
+        transfer = self.get_object()
+        was = transfer.status
+        try:
+            with transaction.atomic():
+                transfer = undo_transfer(transfer, request.user)
+                serializer = self.get_serializer(transfer, data=request.data, partial=True)
+                serializer.is_valid(raise_exception=True)
+                transfer = serializer.save(updated_by=request.user)
+                if was != StockTransfer.Status.DRAFT:
+                    transfer = dispatch_transfer(transfer, request.user)
+                if was == StockTransfer.Status.RECEIVED:
+                    transfer = receive_transfer(
+                        transfer,
+                        {line.pk: line.quantity for line in transfer.lines.all()},
+                        transfer.date,
+                        request.user,
+                    )
+        except StockError as exc:
+            _raise(exc)
+        return Response(self.get_serializer(self.get_queryset().get(pk=pk)).data)
 
     def _may(self, code, company_id) -> bool:
         from apps.access.services import companies_with
