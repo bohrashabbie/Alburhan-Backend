@@ -759,19 +759,26 @@ def adopt_old_invoice(document, user=None) -> Invoice:
         quantity = Decimal(str(row[1] or 0))
         if quantity <= 0:
             continue
+        subtotal = Decimal(str(row[4] or 0))
+        paid = round_money(subtotal * factor, decimals)
+        unit = round_money(subtotal / quantity, decimals)
+        # The invoice discount stays a percent on the line, so a full return gives back exactly
+        # what was paid and a part return its share.
+        gross = quantity * unit
+        off = (Decimal(100) - paid * Decimal(100) / gross) if gross > 0 else ZERO
         line = InvoiceLine(
             invoice=invoice,
             product=product,
             description=name.strip()[:255],
             quantity=quantity,
-            unit_price=round_money(Decimal(str(row[4] or 0)) * factor / quantity, decimals),
+            unit_price=unit,
+            discount_percent=max(off, ZERO).quantize(Decimal("0.000001")),
             delivered_quantity=quantity,
             sequence=index,
         )
         line.compute(decimals)
-        # The line is worth what was paid for it, whatever the rounding of its unit price.
-        line.net_amount = round_money(Decimal(str(row[4] or 0)) * factor, decimals)
-        line.total_amount = line.net_amount
+        line.net_amount = paid
+        line.total_amount = paid
         lines.append(line)
     if not lines:
         raise SalesError(f"{document.number} has no products to return.")

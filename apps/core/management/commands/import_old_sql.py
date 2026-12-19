@@ -50,7 +50,8 @@ PAYMENT = {"1": "Pending", "2": "Due", "3": "Partial", "4": "Paid"}
 SALE_STATUS = {"1": "Completed", "2": "Pending", "3": "Draft"}
 PURCHASE_STATUS = {"1": "Received", "2": "Partial", "3": "Pending", "4": "Ordered"}
 PURCHASE_PAYMENT = {"1": "Due", "2": "Paid"}
-QUOTATION_STATUS = {"1": "Pending", "2": "Sent"}
+# 11 and 12 are what the old screen shows as Pending and Approved.
+QUOTATION_STATUS = {"1": "Pending", "2": "Sent", "11": "Pending", "12": "Approved"}
 TRANSFER_STATUS = {"1": "Completed", "2": "Pending", "3": "Sent"}
 MASTER_MODELS = [
     "reports.LegacyDocument",
@@ -983,7 +984,7 @@ class Command(BaseCommand):
                 f"{stores.get(row['from_warehouse_id'], '?')} → {stores.get(row['to_warehouse_id'], '?')}",
                 TRANSFER_STATUS.get(row["status"], row["status"]),
                 "",
-                None,
+                money(row["grand_total"]),
                 None,
                 None,
                 details(

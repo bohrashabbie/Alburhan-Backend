@@ -1367,6 +1367,8 @@ def test_old_invoice_goods_can_be_returned(admin_api, kuwait, stocked, showroom1
     assert [row["source"] for row in listed["results"]] == ["old"]
 
     inv_line = invoice["lines"][0]
+    assert Decimal(inv_line["unit_price"]) == Decimal("0.833")
+    assert Decimal(inv_line["net_amount"]) == Decimal("9.800")
     note = admin_api.post(
         CN,
         {
@@ -1383,7 +1385,7 @@ def test_old_invoice_goods_can_be_returned(admin_api, kuwait, stocked, showroom1
                     "product": downlight.id,
                     "quantity": "2",
                     "unit_price": inv_line["unit_price"],
-                    "discount_percent": "0",
+                    "discount_percent": inv_line["discount_percent"],
                     "tax_rate": "0",
                     "restock": True,
                 }
