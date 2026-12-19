@@ -1161,3 +1161,45 @@ def test_delivery_note_without_an_invoice(
     assert changed.status_code == 200 and changed.json()["lines"][0]["quantity"].startswith("30")
     assert admin_api.get(url, {"company": kuwait.id, "search": "STC"}).json()["count"] == 1
     assert admin_api.delete(f"{url}{body['id']}/").status_code == 204
+
+
+def test_every_delivery_note_in_one_list(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    """One list, as on the previous system: the notes written here and the old system's notes
+    with their products."""
+    from apps.reports.models import LegacyDocument
+
+    admin_api.post(
+        "/api/v1/sales/loose-deliveries/",
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "branch": showroom1.id,
+            "warehouse": stocked.id,
+            "customer": customer.id,
+            "lines": [{"product": downlight.id, "quantity": "2"}],
+        },
+        format="json",
+    )
+    LegacyDocument.objects.create(
+        company=kuwait,
+        kind="delivery",
+        number="dn-1",
+        date="2025-01-05",
+        party="Old Client",
+        warehouse=stocked.name,
+        details={"invoice": "inv-9", "project": "Tower", "lines": [["A1 · Lamp", "4", "Pcs"]]},
+    )
+    url = "/api/v1/sales/loose-deliveries/all/"
+    body = admin_api.get(url, {"company": kuwait.id}).json()
+    assert body["count"] == 2
+    assert [row["source"] for row in body["results"]] == ["loose", "old"]
+    old = admin_api.get(url, {"company": kuwait.id, "search": "inv-9"}).json()["results"]
+    assert len(old) == 1 and old[0]["id"] < 0 and old[0]["invoice_number"] == "inv-9"
+    assert old[0]["doc"]["lines"] == [
+        {"sku": "A1", "product_name": "Lamp", "description": "", "quantity": "4", "uom": "Pcs"}
+    ]
+    assert (
+        admin_api.get(url, {"company": kuwait.id, "date_from": "2026-01-01"}).json()["count"] == 1
+    )

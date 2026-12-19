@@ -768,6 +768,11 @@ class DeliveryViewSet(CompanyScopedModelViewSet):
         return Response(self.get_serializer(self.get_queryset().get(pk=pk)).data)
 
 
+# In the one list of delivery notes, a note without an invoice gets its id above this, so it
+# never shares one with a note of an invoice.
+LOOSE_ID_BASE = 1_000_000_000
+
+
 class LooseDeliveryViewSet(CompanyScopedModelViewSet):
     """Delivery notes written without an invoice (the previous system's "New delivery note (no
     invoice)"). A paper for the driver and the customer: nothing is booked."""
@@ -784,6 +789,7 @@ class LooseDeliveryViewSet(CompanyScopedModelViewSet):
     )
     serializer_class = serializers.LooseDeliveryNoteSerializer
     permission_resource = "sales.delivery"
+    action_permissions = {"all": "sales.delivery.view"}
     branch_lookup = "branch"
     branch_field = "branch"
     filterset_fields = ["company", "warehouse", "branch", "customer"]
@@ -797,6 +803,145 @@ class LooseDeliveryViewSet(CompanyScopedModelViewSet):
         "attention_to",
         "project",
     ]
+
+    @action(detail=False, methods=["get"], url_path="all")
+    def all(self, request):
+        """Every delivery note in one list, as the previous system showed them: the notes of
+        invoices, the notes written without an invoice and the previous system's own, newest
+        first. Each row carries what the list, the viewer and the printed note need."""
+        from datetime import date as date_type
+
+        from django.db.models import Q
+
+        from apps.organization.models import Company, Warehouse
+        from apps.reports.models import LegacyDocument
+
+        params = request.query_params
+        company = Company.objects.filter(pk=params.get("company") or 0).first()
+        if company is None:
+            raise ValidationError({"company": "Choose the company."})
+        loose = self.filter_queryset(self.get_queryset())
+        other = DeliveryViewSet(request=request, action="list", format_kwarg=None, kwargs={})
+        other.args = ()
+        linked = other.filter_queryset(other.get_queryset())
+        if (params.get("branch") or "").isdigit():
+            linked = linked.filter(invoice__branch_id=int(params["branch"]))
+        old = LegacyDocument.objects.filter(company=company, kind=LegacyDocument.Kind.DELIVERY)
+
+        def stores_of(branch_ids):
+            names = Warehouse.objects.filter(company=company, branch__in=branch_ids)
+            match = Q(pk__in=[])
+            for name in names.values_list("name", flat=True):
+                match |= Q(warehouse__iexact=name)
+            return match
+
+        whole, branches = request.user.permission_scope("sales.delivery.view")
+        if not request.user.is_superuser and company.pk not in whole:
+            old = old.filter(stores_of(branches))
+        if (params.get("branch") or "").isdigit():
+            old = old.filter(stores_of([int(params["branch"])]))
+        if params.get("warehouse") or params.get("customer"):
+            old = old.none()
+        term = (params.get("search") or "").strip()
+        if term:
+            old = old.filter(
+                Q(number__icontains=term)
+                | Q(party__icontains=term)
+                | Q(phone__icontains=term.replace(" ", ""))
+                | Q(details__invoice__icontains=term)
+                | Q(details__project__icontains=term)
+            )
+        if day := parse_date(params.get("date_from") or ""):
+            loose, linked, old = (q.filter(date__gte=day) for q in (loose, linked, old))
+        if day := parse_date(params.get("date_to") or ""):
+            loose, linked, old = (q.filter(date__lte=day) for q in (loose, linked, old))
+
+        keys = [(row[0], 2, row[1]) for row in loose.order_by().values_list("date", "pk")]
+        keys += [(row[0], 1, row[1]) for row in linked.order_by().values_list("date", "pk")]
+        keys += [
+            (row[0] or date_type(1900, 1, 1), 0, row[1])
+            for row in old.order_by().values_list("date", "pk")
+        ]
+        try:
+            page = max(int(params.get("page") or 1), 1)
+            size = min(max(int(params.get("page_size") or 50), 1), 500)
+        except ValueError:
+            page, size = 1, 50
+        picked = sorted(keys, reverse=True)[(page - 1) * size : page * size]
+
+        def ids(rank):
+            return [key for _, kind, key in picked if kind == rank]
+
+        rows = {}
+        for doc in self.get_serializer(self.queryset.filter(pk__in=ids(2)), many=True).data:
+            rows[(2, doc["id"])] = {
+                "id": LOOSE_ID_BASE + doc["id"],
+                "source": "loose",
+                "status": "posted",
+                "date": doc["date"],
+                "number": doc["number"],
+                "reference": doc["reference"],
+                "invoice_number": "",
+                "warehouse_name": doc["warehouse_name"],
+                "customer_name": doc["customer_name"],
+                "customer_phone": doc["customer_phone"],
+                "products": len(doc["lines"]),
+                "doc": doc,
+            }
+        notes = other.get_serializer(other.queryset.filter(pk__in=ids(1)), many=True).data
+        for doc in notes:
+            rows[(1, doc["id"])] = {
+                "id": doc["id"],
+                "source": "invoice",
+                "status": doc["status"],
+                "date": doc["date"],
+                "number": doc["number"],
+                "reference": "",
+                "invoice_number": doc["invoice_number"],
+                "warehouse_name": doc["warehouse_name"],
+                "customer_name": doc["customer_name"],
+                "customer_phone": doc["customer_phone"],
+                "products": len(doc["lines"]),
+                "doc": doc,
+            }
+        for doc in LegacyDocument.objects.filter(pk__in=ids(0)):
+            details = doc.details or {}
+            lines = []
+            for line in details.get("lines") or []:
+                code, _, name = str(line[0] or "").partition(" · ")
+                lines.append(
+                    {
+                        "sku": code.strip(),
+                        "product_name": name.strip(),
+                        "description": "",
+                        "quantity": str(line[1] if len(line) > 1 else ""),
+                        "uom": str(line[2] if len(line) > 2 else ""),
+                    }
+                )
+            rows[(0, doc.pk)] = {
+                # Minus, so an old note never shares an id with one of this system's.
+                "id": -doc.pk,
+                "source": "old",
+                "status": "posted",
+                "date": doc.date.isoformat() if doc.date else None,
+                "number": doc.number,
+                "reference": "",
+                "invoice_number": details.get("invoice") or "",
+                "warehouse_name": doc.warehouse,
+                "customer_name": doc.party,
+                "customer_phone": doc.phone,
+                "products": len(lines),
+                "doc": {
+                    "attention_to": details.get("attention_to") or "",
+                    "project": details.get("project") or "",
+                    "notes": details.get("sale_note") or "",
+                    "staff_note": details.get("staff_note") or "",
+                    "prepared_by_name": details.get("by") or "",
+                    "lines": lines,
+                },
+            }
+        results = [rows.get((kind, key)) for _, kind, key in picked]
+        return Response({"count": len(keys), "results": [row for row in results if row]})
 
 
 class ReceiptFilter(DateRangeFilter):
