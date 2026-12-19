@@ -649,8 +649,8 @@ def make_sale(
     recompute(invoice, invoice_lines)
     InvoiceLine.objects.bulk_create(invoice_lines)
     invoice.save(update_fields=["subtotal", "tax_total", "total"])
-    allow_due = customer.pk != register.walk_in_customer_id
-    cash_kept, change = _check_payments(payments, invoice.total, allow_due=allow_due)
+    # Any sale may be left unpaid, or part paid, and settled later from the invoice list.
+    cash_kept, change = _check_payments(payments, invoice.total, allow_due=True)
 
     try:
         invoice = post_invoice(invoice, user, allow_zero=sample)

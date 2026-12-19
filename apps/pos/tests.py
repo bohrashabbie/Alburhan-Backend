@@ -251,13 +251,6 @@ def test_split_knet_and_cash_with_service_line(
 
 def test_checkout_rejections(admin_api, kuwait, register, shift, downlight, uae, warehouses):
     url = f"{SALES}checkout/"
-    short = admin_api.post(
-        url,
-        cart(shift["id"], [{"product": downlight.id}], [{"method": "cash", "amount": "1"}]),
-        format="json",
-    )
-    assert short.status_code == 400 and "short" in short.json()["fields"]["payments"]
-
     card_over = admin_api.post(
         url,
         cart(shift["id"], [{"product": downlight.id}], [{"method": "card", "amount": "9"}]),
@@ -728,9 +721,7 @@ def test_only_a_manager_gives_a_sample_invoice(api, make_user, make_role, shift,
     assert "sample" in response.json()["fields"]
 
 
-def test_named_customer_may_leave_a_balance_due_walk_in_may_not(
-    admin_api, shift, downlight, kuwait
-):
+def test_any_customer_may_leave_a_balance_due(admin_api, shift, downlight, kuwait):
     short = admin_api.post(
         f"{SALES}checkout/",
         cart(
@@ -740,8 +731,8 @@ def test_named_customer_may_leave_a_balance_due_walk_in_may_not(
         ),
         format="json",
     )
-    assert short.status_code == 400
-    assert "payments" in short.json()["fields"]
+    assert short.status_code == 201, short.json()
+    assert Invoice.objects.get(pk=short.json()["invoice"]).amount_due == Decimal("4.000")
 
     buyer = Customer.objects.create(
         company=kuwait, code="KW-CUS-9", name="Contractor", mobile="+965 1"
@@ -886,3 +877,60 @@ def test_a_till_sale_is_changed_afterwards(admin_api, kuwait, register, shift, d
     assert invoice.amount_paid == Decimal("4.500")
     paid = [p.amount for p in Sale.objects.get(pk=sale["id"]).payments.order_by("id")]
     assert paid == [Decimal("9.000"), Decimal("-4.500")]
+
+
+def test_a_walk_in_sale_can_be_left_unpaid_and_paid_later(
+    admin_api, kuwait, register, shift, downlight
+):
+    sale = admin_api.post(
+        f"{SALES}checkout/",
+        cart(shift["id"], [{"product": downlight.id, "quantity": "2"}], []),
+        format="json",
+    )
+    assert sale.status_code == 201, sale.json()
+    from apps.sales.models import Invoice
+
+    invoice = Invoice.objects.get(pk=sale.json()["invoice"])
+    assert invoice.status == "posted" and invoice.amount_due == Decimal("9.000")
+    assert qty(register.warehouse, downlight) == Decimal(18)
+
+
+def test_adding_stock_can_start_a_minus_quantity_from_zero(
+    admin_api, kuwait, register, shift, downlight, warehouses
+):
+    """A store at minus 2 that adds 10 shows 8, or 10 when the minus is not to be taken off."""
+    from apps.inventory.stock_entry import add_stock
+    from apps.users.models import User
+
+    user = User.objects.filter(is_superuser=True).first()
+    store = warehouses["kw_main"]
+    line = {
+        "product": downlight.id,
+        "quantity": "2",
+        "sources": [{"warehouse": store.id, "quantity": "2"}],
+    }
+    sold = admin_api.post(
+        f"{SALES}checkout/",
+        cart(shift["id"], [line], [{"method": "cash", "amount": "9"}]),
+        format="json",
+    )
+    assert sold.status_code == 201, sold.json()
+    assert qty(store, downlight) == Decimal(-2)
+    entry = [
+        {"warehouse": store.id, "product": downlight.id, "quantity": Decimal(10), "unit_cost": None}
+    ]
+    add_stock(user, date(2026, 3, 12), "correction", "", entry)
+    assert qty(store, downlight) == Decimal(8)
+
+    sold = admin_api.post(
+        f"{SALES}checkout/",
+        cart(
+            shift["id"],
+            [{**line, "quantity": "10", "sources": [{"warehouse": store.id, "quantity": "10"}]}],
+            [{"method": "cash", "amount": "45"}],
+        ),
+        format="json",
+    )
+    assert sold.status_code == 201 and qty(store, downlight) == Decimal(-2)
+    add_stock(user, date(2026, 3, 12), "correction", "", entry, ignore_minus=True)
+    assert qty(store, downlight) == Decimal(10)

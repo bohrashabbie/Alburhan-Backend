@@ -266,6 +266,40 @@ def post_adjustment(adjustment: StockAdjustment, user=None) -> StockAdjustment:
     return adjustment
 
 
+@transaction.atomic
+def clear_minus(company, warehouse, products, on_date: date, user=None, why: str = ""):
+    """Bring products that show a minus quantity in a store back to zero, before stock is added:
+    the person adding stock chose not to have the minus taken off what they add. Booked as a
+    stock correction of its own, so the books show it. Returns the adjustment, or None."""
+    short = {
+        row.product_id: -row.quantity
+        for row in StockBalance.objects.filter(
+            warehouse=warehouse,
+            product__in=products,
+            status=StockStatus.AVAILABLE,
+            quantity__lt=0,
+        )
+    }
+    if not short:
+        return None
+    adjustment = StockAdjustment.objects.create(
+        company=company,
+        date=on_date,
+        warehouse=warehouse,
+        reason=StockAdjustment.Reason.CORRECTION,
+        note=why or "Minus quantity set to zero before adding stock",
+        created_by=user,
+        updated_by=user,
+    )
+    StockAdjustmentLine.objects.bulk_create(
+        [
+            StockAdjustmentLine(adjustment=adjustment, product_id=product_id, quantity=quantity)
+            for product_id, quantity in short.items()
+        ]
+    )
+    return post_adjustment(adjustment, user)
+
+
 # --- Transfers -----------------------------------------------------------------------------------
 
 
@@ -326,7 +360,11 @@ def dispatch_transfer(transfer: StockTransfer, user=None) -> StockTransfer:
 
 @transaction.atomic
 def receive_transfer(
-    transfer: StockTransfer, quantities: dict[int, Decimal], on_date: date, user=None
+    transfer: StockTransfer,
+    quantities: dict[int, Decimal],
+    on_date: date,
+    user=None,
+    ignore_minus: bool = False,
 ) -> StockTransfer:
     """Transfer In: received quantities move from in transit to available. Partial is allowed."""
     transfer = (
@@ -337,6 +375,14 @@ def receive_transfer(
     if transfer.status not in (StockTransfer.Status.IN_TRANSIT, StockTransfer.Status.PARTIAL):
         raise StockError("Only transfers in transit can be received.")
     lines = {line.pk: line for line in transfer.lines.select_related("product", "product__uom")}
+    if ignore_minus:
+        clear_minus(
+            transfer.company,
+            transfer.to_warehouse,
+            [line.product_id for line in lines.values()],
+            on_date,
+            user,
+        )
     received_any = False
     for line_id, quantity in quantities.items():
         line = lines.get(int(line_id))

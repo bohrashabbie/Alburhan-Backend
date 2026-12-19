@@ -14,7 +14,7 @@ from apps.catalog.models import Product
 from apps.organization.models import Company, Warehouse
 
 from .models import ProductCost, StockAdjustment, StockAdjustmentLine, StockBalance, StockStatus
-from .services import StockError, post_adjustment
+from .services import StockError, clear_minus, post_adjustment
 
 ZERO = Decimal("0")
 CREATE, POST = "inventory.adjustment.create", "inventory.adjustment.post"
@@ -99,7 +99,9 @@ def grid(user, product_ids: list[int]) -> dict:
 
 
 @transaction.atomic
-def add_stock(user, on_date: date, reason: str, note: str, entries: list[dict]) -> list:
+def add_stock(
+    user, on_date: date, reason: str, note: str, entries: list[dict], ignore_minus: bool = False
+) -> list:
     """entries: [{warehouse, product, quantity, unit_cost}]. Returns the posted adjustments."""
     if reason not in (StockAdjustment.Reason.OPENING, StockAdjustment.Reason.CORRECTION):
         raise StockError("Choose opening stock or stock received.", "reason")
@@ -148,6 +150,8 @@ def add_stock(user, on_date: date, reason: str, note: str, entries: list[dict]) 
                     company=company, code=OPENING_EQUITY
                 ).first()
             counter = equity[company.pk]
+        if ignore_minus:
+            clear_minus(company, store, [row["product"] for row in rows], on_date, user)
         adjustment = StockAdjustment.objects.create(
             company=company,
             date=on_date,

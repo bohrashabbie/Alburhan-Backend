@@ -223,6 +223,7 @@ class ReceiveSerializer(serializers.Serializer):
         child=serializers.DecimalField(max_digits=18, decimal_places=4, min_value=Decimal(0)),
         help_text="{line id: quantity received now}",
     )
+    ignore_minus = serializers.BooleanField(required=False, default=False)
 
 
 # --- Counts --------------------------------------------------------------------------------------
@@ -432,6 +433,9 @@ class StockEntrySerializer(serializers.Serializer):
     reason = serializers.ChoiceField(choices=["opening", "correction"])
     note = serializers.CharField(allow_blank=True, required=False, default="")
     entries = StockEntryLineSerializer(many=True, allow_empty=False)
+    ignore_minus = serializers.BooleanField(
+        required=False, default=False, help_text="Start products that show a minus from zero."
+    )
 
 
 class ManualProductSerializer(serializers.Serializer):

@@ -622,3 +622,6 @@ class QuickPurchaseSerializer(serializers.Serializer):
     paid_from = serializers.PrimaryKeyRelatedField(
         queryset=Journal.objects.all(), required=False, allow_null=True, default=None
     )
+    ignore_minus = serializers.BooleanField(
+        required=False, default=False, help_text="Start products that show a minus from zero."
+    )

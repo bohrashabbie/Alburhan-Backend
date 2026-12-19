@@ -994,3 +994,48 @@ def test_old_system_invoice_is_corrected_and_deleted_by_an_administrator(admin_a
     assert (doc.party, doc.phone) == ("Sara Ali", "98883330")
     assert admin_api.delete(url).status_code == 204
     assert not LegacyDocument.objects.filter(pk=doc.pk).exists()
+
+
+def test_dummy_invoice_list_holds_new_and_old_dummy_bills(
+    admin_api, kuwait, books, showroom1, customer, downlight
+):
+    from apps.reports.models import LegacyDocument
+
+    invoice = post_invoice(admin_api, kuwait, showroom1, customer, [line(downlight, "2")])
+    made = admin_api.post(
+        QT,
+        invoice_payload(
+            kuwait,
+            showroom1,
+            customer,
+            [line(downlight, "2", "12")],
+            is_proforma=True,
+            reference=invoice["number"],
+        ),
+        format="json",
+    )
+    assert made.status_code == 201, made.json()
+    LegacyDocument.objects.create(
+        company=kuwait,
+        kind="dummy_sale",
+        number="inv-5",
+        date=date(2026, 1, 5),
+        party="Sara",
+        phone="98883330",
+        payment_status="Paid",
+        total=9,
+        paid=9,
+        due=0,
+    )
+    LegacyDocument.objects.create(company=kuwait, kind="sale", number="inv-6", total=1)
+    rows = admin_api.get(f"{QT}dummy/?company={kuwait.id}").json()
+    assert rows["count"] == 2
+    new, old = rows["results"]
+    assert (new["source"], new["reference"], new["payment_status"]) == (
+        "new",
+        invoice["number"],
+        "Due",
+    )
+    assert (old["source"], old["number"], old["paid"]) == ("old", "inv-5", "9.000")
+    found = admin_api.get(f"{QT}dummy/?company={kuwait.id}&search=98883330").json()
+    assert [row["number"] for row in found["results"] if row["source"] == "old"] == ["inv-5"]

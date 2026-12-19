@@ -898,6 +898,10 @@ def quick_purchase(user, data: dict) -> dict:
     result = {"order": order, "receipt": None, "bill": None, "payment": None}
     if not received:
         return result
+    if data.get("ignore_minus"):
+        from apps.inventory.services import clear_minus
+
+        clear_minus(company, warehouse, [line["product"] for line in data["lines"]], on_date, user)
 
     receipt = GoodsReceipt.objects.create(
         company=company,

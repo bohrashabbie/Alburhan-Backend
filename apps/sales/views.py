@@ -111,6 +111,7 @@ class QuotationViewSet(BranchDocumentViewSet):
         "history": "sales.quotation.view",
         "unfreeze": "sales.quotation.freeze",
         "xlsx": "sales.quotation.view",
+        "dummy": "sales.quotation.view",
     }
     filterset_class = QuotationFilter
     search_fields = [
@@ -122,6 +123,130 @@ class QuotationViewSet(BranchDocumentViewSet):
         "customer__phone",
     ]
     ordering_fields = ["date", "number", "total", "created_at"]
+
+    @action(detail=False, methods=["get"], url_path="dummy")
+    def dummy(self, request):
+        """The Dummy Invoice list as the previous system showed it: dummy bills made here and
+        the previous system's together, newest first. A dummy bill carries the number of the
+        invoice it was made from (its reference), and shows that invoice's payment."""
+        from datetime import date as date_type
+
+        from apps.access.services import companies_with
+        from apps.organization.models import Company, Warehouse
+        from apps.reports.models import LegacyDocument
+
+        params = request.query_params
+        company = Company.objects.filter(pk=params.get("company") or 0).first()
+        if company is None:
+            raise ValidationError({"company": "Choose the company."})
+        ours = self.filter_queryset(self.get_queryset()).filter(is_proforma=True)
+        old = LegacyDocument.objects.filter(company=company, kind="dummy_sale")
+        wide, branch_ids = request.user.permission_scope("sales.quotation.view")
+        if not request.user.is_superuser and company.pk not in wide:
+            if company.pk not in companies_with(request.user, "sales.quotation.view"):
+                old = old.none()
+            names = Warehouse.objects.filter(company=company, branch_id__in=branch_ids)
+            old = old.filter(warehouse__in=names.values("name"))
+        if params.get("branch"):
+            names = Warehouse.objects.filter(company=company, branch_id=params["branch"])
+            old = old.filter(warehouse__in=names.values("name"))
+        term = (params.get("search") or "").strip()
+        if term:
+            from django.db.models import Q
+
+            old = old.filter(
+                Q(number__icontains=term)
+                | Q(party__icontains=term)
+                | Q(phone__icontains=term.replace(" ", ""))
+            )
+        if day := parse_date(params.get("date_from") or ""):
+            old = old.filter(date__gte=day)
+        if day := parse_date(params.get("date_to") or ""):
+            old = old.filter(date__lte=day)
+        wanted = (params.get("payment_status") or "").lower()
+        if wanted:
+            old = old.filter(payment_status__iexact=wanted)
+        if params.get("status") or params.get("customer"):
+            old = old.none()
+
+        keys = [(row[0], 1, row[1]) for row in ours.order_by().values_list("date", "pk")]
+        keys += [
+            (row[0] or date_type(1900, 1, 1), 0, row[1])
+            for row in old.order_by().values_list("date", "pk")
+        ]
+        try:
+            page = max(int(params.get("page") or 1), 1)
+            size = min(max(int(params.get("page_size") or 50), 1), 500)
+        except ValueError:
+            page, size = 1, 50
+        picked = sorted(keys, reverse=True)[(page - 1) * size : page * size]
+        new_rows = {
+            row["id"]: row
+            for row in self.get_serializer(
+                self.queryset.filter(pk__in=[key for _, rank, key in picked if rank]), many=True
+            ).data
+        }
+        sources = {
+            row.number: row
+            for row in Invoice.objects.filter(
+                company=company,
+                number__in=[row["reference"] for row in new_rows.values() if row["reference"]],
+            )
+        }
+        old_rows = {
+            doc.pk: doc
+            for doc in LegacyDocument.objects.filter(
+                pk__in=[key for _, rank, key in picked if not rank]
+            )
+        }
+        results = []
+        for _, rank, key in picked:
+            if rank and key in new_rows:
+                row = dict(new_rows[key])
+                invoice = sources.get(row["reference"])
+                paid = invoice.amount_paid if invoice else None
+                results.append(
+                    {
+                        **row,
+                        "source": "new",
+                        "paid": str(paid) if invoice else None,
+                        "payment_status": (
+                            None
+                            if invoice is None
+                            else "Paid"
+                            if invoice.amount_due <= 0
+                            else "Partial"
+                            if paid > 0
+                            else "Due"
+                        ),
+                    }
+                )
+            elif not rank and key in old_rows:
+                doc = old_rows[key]
+                results.append(
+                    {
+                        "source": "old",
+                        "id": -doc.pk,
+                        "number": doc.number,
+                        "reference": doc.number,
+                        "date": doc.date.isoformat() if doc.date else None,
+                        "status": "sent",
+                        "customer_name": doc.party,
+                        "customer_phone": doc.phone,
+                        "branch_name": doc.warehouse,
+                        "currency": company.currency_id,
+                        "total": str(doc.total or 0),
+                        "paid": str(doc.paid or 0),
+                        "amount_paid": str(doc.paid or 0),
+                        "amount_due": str(doc.due or 0),
+                        "payment_status": doc.payment_status,
+                        "sale_status": doc.status,
+                        "details": doc.details,
+                    }
+                )
+        if wanted:
+            results = [row for row in results if (row["payment_status"] or "").lower() == wanted]
+        return Response({"count": len(keys), "results": results})
 
     @action(detail=True, methods=["get"])
     def xlsx(self, request, pk=None):

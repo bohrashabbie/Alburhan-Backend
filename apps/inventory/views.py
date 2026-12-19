@@ -208,6 +208,7 @@ class TransferViewSet(CompanyScopedModelViewSet):
                 data.validated_data["quantities"],
                 data.validated_data["date"],
                 request.user,
+                ignore_minus=data.validated_data.get("ignore_minus", False),
             )
         except StockError as exc:
             _raise(exc)
@@ -521,6 +522,7 @@ class StockEntryView(APIView):
                 values["reason"],
                 values.get("note", ""),
                 values["entries"],
+                ignore_minus=values.get("ignore_minus", False),
             )
         except StockError as exc:
             _raise(exc)
