@@ -515,6 +515,7 @@ def make_sale(
     sale_note: str = "",
     staff_note: str = "",
     payment_note: str = "",
+    on_date: date | None = None,
 ) -> Sale:
     """Ring up a sale. `lines`: [{product, quantity, discount_percent, unit_price}], priced from
     the register's price list unless a price was typed. `payments`: [{method, amount, reference}], cash may exceed the bill."""
@@ -546,7 +547,11 @@ def make_sale(
     if not customer.is_active:
         raise PosError("This customer is inactive.", "customer")
 
+    # A bill may be dated on an earlier day: its invoice, delivery and payment carry that date.
     today = timezone.localdate()
+    if on_date and on_date > today:
+        raise PosError("The bill's date can't be in the future.", "date")
+    today = on_date or today
     price_list = price_list_for(register, today)
     if price_list is None:
         raise PosError("This register has no valid price list.", "lines")

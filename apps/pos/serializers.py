@@ -227,6 +227,12 @@ class CartSerializer(serializers.Serializer):
     customer = serializers.PrimaryKeyRelatedField(
         queryset=Customer.objects.all(), required=False, allow_null=True, default=None
     )
+    date = serializers.DateField(
+        required=False,
+        allow_null=True,
+        default=None,
+        help_text="The bill's date; today when empty.",
+    )
     reference = serializers.CharField(allow_blank=True, required=False, default="", max_length=100)
     coupon = serializers.CharField(allow_blank=True, required=False, default="", max_length=40)
     lines = CartLineSerializer(many=True)

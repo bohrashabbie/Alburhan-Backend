@@ -934,3 +934,34 @@ def test_adding_stock_can_start_a_minus_quantity_from_zero(
     assert sold.status_code == 201 and qty(store, downlight) == Decimal(-2)
     add_stock(user, date(2026, 3, 12), "correction", "", entry, ignore_minus=True)
     assert qty(store, downlight) == Decimal(10)
+
+
+def test_till_bill_on_an_earlier_date(admin_api, kuwait, register, downlight):
+    """The till's date field: the bill, its delivery and its payment carry the chosen day."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from apps.sales.models import Invoice
+
+    day = timezone.localdate() - timedelta(days=2)
+
+    def sell(on):
+        return admin_api.post(
+            f"{SALES}checkout/",
+            {
+                "register": register.id,
+                "date": on.isoformat(),
+                "lines": [{"product": downlight.id}],
+                "payments": [{"method": "cash", "amount": "4.5"}],
+            },
+            format="json",
+        )
+
+    sold = sell(day)
+    assert sold.status_code == 201, sold.json()
+    assert sold.json()["date"] == day.isoformat()
+    invoice = Invoice.objects.get(pk=sold.json()["invoice"])
+    assert invoice.date == day
+    assert all(note.date == day for note in invoice.deliveries.all())
+    assert sell(timezone.localdate() + timedelta(days=1)).status_code == 400

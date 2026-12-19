@@ -256,6 +256,7 @@ class SaleViewSet(
                 sale_note=cart.get("sale_note", ""),
                 staff_note=cart.get("staff_note", ""),
                 payment_note=cart.get("payment_note", ""),
+                on_date=cart.get("date"),
             )
         except PosError as exc:
             _raise(exc)
