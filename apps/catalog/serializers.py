@@ -130,6 +130,16 @@ class ProductSerializer(serializers.ModelSerializer):
     brand_name = serializers.CharField(source="brand.name", read_only=True, default=None)
     uom_code = serializers.CharField(source="uom.code", read_only=True)
     image_url = serializers.SerializerMethodField()
+    # Filled on the list when a company is chosen (see ProductViewSet.list).
+    stock_quantity = serializers.DecimalField(
+        max_digits=18, decimal_places=4, read_only=True, default=None
+    )
+    list_price = serializers.DecimalField(
+        max_digits=18, decimal_places=3, read_only=True, default=None
+    )
+    average_cost = serializers.DecimalField(
+        max_digits=18, decimal_places=3, read_only=True, default=None
+    )
 
     class Meta:
         model = Product
@@ -176,6 +186,9 @@ class ProductSerializer(serializers.ModelSerializer):
             "income_account",
             "expense_account",
             "image_url",
+            "stock_quantity",
+            "list_price",
+            "average_cost",
             "is_active",
             "notes",
             *AUDIT_FIELDS,

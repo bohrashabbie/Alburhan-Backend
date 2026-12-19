@@ -1,6 +1,9 @@
+import csv
 from decimal import Decimal, InvalidOperation
 
-from django.db.models import Count
+from django.db.models import Count, DecimalField, OuterRef, Subquery, Sum, Value
+from django.db.models.functions import Coalesce
+from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from django.utils.text import slugify
@@ -59,11 +62,160 @@ class ProductViewSet(AuditedModelViewSet):
         "ip_rating",
         "model_code",
     ]
-    action_permissions = {"image": "catalog.product.update", "import_csv": "catalog.product.create"}
+    action_permissions = {
+        "image": "catalog.product.update",
+        "import_csv": "catalog.product.create",
+        "export": "catalog.product.view",
+    }
     search_fields = ["sku", "model_code", "barcode", "name", "name_ar"]
-    ordering_fields = ["sku", "name", "wattage", "created_at"]
+    ordering_fields = ["sku", "name", "wattage", "created_at", "stock_quantity", "list_price"]
 
     image = image_action("image", "catalog.product.update")
+
+    def _stock_company(self):
+        """The company whose quantities, price and cost the list shows (?company=), when the
+        user works there."""
+        from apps.organization.models import Company
+
+        raw = self.request.query_params.get("company") or ""
+        if not raw.isdigit() or int(raw) not in self.request.user.allowed_company_ids():
+            return None
+        return Company.objects.filter(pk=raw).first()
+
+    def _sees_cost(self, company) -> bool:
+        from apps.access.services import is_company_admin
+
+        user = self.request.user
+        return is_company_admin(user, company.pk) or user.has_erp_permission(
+            "accounting.report.view", company_id=company.pk
+        )
+
+    def _balances(self, company):
+        """Sellable stock in the company's stores (one store with ?warehouse=)."""
+        from apps.inventory.models import StockBalance
+
+        balances = StockBalance.objects.filter(company=company, status="available").exclude(
+            warehouse__warehouse_type="transit"
+        )
+        store = self.request.query_params.get("warehouse") or ""
+        return balances.filter(warehouse_id=store) if store.isdigit() else balances
+
+    def get_queryset(self):
+        from apps.inventory.models import ProductCost
+
+        queryset = super().get_queryset()
+        if self.action not in ("list", "export"):
+            return queryset
+        quantity_field = DecimalField(max_digits=18, decimal_places=4)
+        company = self._stock_company()
+        if company is None:
+            nothing = Value(None, output_field=quantity_field)
+            return queryset.annotate(
+                stock_quantity=nothing, list_price=nothing, average_cost=nothing
+            )
+        quantity = (
+            self._balances(company)
+            .filter(product=OuterRef("pk"))
+            .values("product")
+            .annotate(total=Sum("quantity"))
+            .values("total")
+        )
+        price = (
+            PriceListItem.objects.filter(
+                price_list__company=company, price_list__is_default=True, product=OuterRef("pk")
+            )
+            .order_by("min_quantity")
+            .values("unit_price")[:1]
+        )
+        cost = ProductCost.objects.filter(company=company, product=OuterRef("pk")).values(
+            "average_cost"
+        )[:1]
+        return queryset.annotate(
+            stock_quantity=Coalesce(Subquery(quantity), Value(0), output_field=quantity_field),
+            list_price=Subquery(price),
+            average_cost=Subquery(cost),
+        )
+
+    def _by_store(self, company, product_ids) -> dict[int, list[tuple[str, Decimal]]]:
+        found: dict[int, list[tuple[str, Decimal]]] = {}
+        rows = (
+            self._balances(company)
+            .filter(product_id__in=product_ids)
+            .exclude(quantity=0)
+            .values("product_id", "warehouse__name")
+            .annotate(total=Sum("quantity"))
+            .order_by("warehouse__name")
+        )
+        for row in rows:
+            found.setdefault(row["product_id"], []).append((row["warehouse__name"], row["total"]))
+        return found
+
+    def list(self, request, *args, **kwargs):
+        """With ?company= each product also carries its quantity (in all stores, and store by
+        store), its price in the default price list and, for those who may see it, its cost."""
+        response = super().list(request, *args, **kwargs)
+        company = self._stock_company()
+        rows = response.data["results"] if isinstance(response.data, dict) else response.data
+        if company is None:
+            return response
+        by_store = self._by_store(company, [row["id"] for row in rows])
+        sees_cost = self._sees_cost(company)
+        for row in rows:
+            row["stock_stores"] = [
+                {"name": name, "quantity": str(quantity)}
+                for name, quantity in by_store.get(row["id"], [])
+            ]
+            if not sees_cost:
+                row["average_cost"] = None
+        return response
+
+    @extend_schema(responses=None)
+    @action(detail=False, methods=["get"])
+    def export(self, request):
+        """The product list as a sheet for Excel: every product that matches the filters, with
+        its price and the quantity in each store. Needs ?company=."""
+        from apps.organization.models import Warehouse
+
+        company = self._stock_company()
+        if company is None:
+            raise ValidationError({"company": "Choose the company."})
+        products = list(self.filter_queryset(self.get_queryset()))
+        by_store = self._by_store(company, [product.pk for product in products])
+        stores = list(
+            Warehouse.objects.filter(company=company, is_active=True)
+            .exclude(warehouse_type="transit")
+            .order_by("name")
+            .values_list("name", flat=True)
+        )
+        sees_cost = self._sees_cost(company)
+
+        def plain(value):
+            return "" if value is None else format(Decimal(value).normalize(), "f")
+
+        response = HttpResponse(content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = 'attachment; filename="products.csv"'
+        response.write("\ufeff")  # so Excel reads Arabic names
+        sheet = csv.writer(response)
+        sheet.writerow(
+            ["Code", "Name", "Brand", "Category", "Unit", "Price"]
+            + (["Cost"] if sees_cost else [])
+            + ["Quantity", *stores]
+        )
+        for product in products:
+            here = dict(by_store.get(product.pk, []))
+            sheet.writerow(
+                [
+                    product.sku,
+                    product.name,
+                    product.brand.name if product.brand else "",
+                    product.category.name,
+                    product.uom.code,
+                    plain(product.list_price),
+                ]
+                + ([plain(product.average_cost)] if sees_cost else [])
+                + [plain(product.stock_quantity), *[plain(here.get(store)) for store in stores]]
+            )
+        return response
 
     @extend_schema(request=None, responses=None)
     @action(detail=False, methods=["post"], url_path="import")

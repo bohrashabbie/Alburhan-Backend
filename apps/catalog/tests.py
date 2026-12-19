@@ -377,3 +377,58 @@ def test_import_products_from_csv(api, make_user):
         ).status_code
         == 400
     )
+
+
+def test_product_list_shows_quantity_price_and_cost(
+    api, admin_api, make_role, make_user, kuwait, warehouses, downlight
+):
+    """With a company chosen, each product carries its stock (in all, and store by store), its
+    price and, for those who may see it, its cost."""
+    from django.utils import timezone
+
+    from apps.inventory.models import StockMove, StockStatus
+    from apps.inventory.services import move
+
+    for store, quantity in (("kw_main", 7), ("kw_sr1", 3)):
+        move(
+            kuwait,
+            warehouses[store],
+            downlight,
+            StockStatus.AVAILABLE,
+            Decimal(quantity),
+            on_date=timezone.localdate(),
+            move_type=StockMove.MoveType.ADJUSTMENT,
+            affects_cost=True,
+            unit_cost=Decimal("2"),
+        )
+    prices = PriceList.objects.create(
+        company=kuwait, name="Retail", currency_id="KWD", is_default=True
+    )
+    PriceListItem.objects.create(price_list=prices, product=downlight, unit_price=Decimal("4.5"))
+
+    row = admin_api.get("/api/v1/catalog/products/", {"company": kuwait.id}).json()["results"][0]
+    assert Decimal(row["stock_quantity"]) == 10 and Decimal(row["list_price"]) == Decimal("4.5")
+    assert Decimal(row["average_cost"]) == 2
+    assert [(s["name"], Decimal(s["quantity"])) for s in row["stock_stores"]] == [
+        ("Main", 7),
+        ("SR1", 3),
+    ]
+    one = admin_api.get(
+        "/api/v1/catalog/products/",
+        {"company": kuwait.id, "warehouse": warehouses["kw_sr1"].id, "ordering": "-stock_quantity"},
+    ).json()["results"][0]
+    assert Decimal(one["stock_quantity"]) == 3
+    assert admin_api.get("/api/v1/catalog/products/").json()["results"][0]["stock_quantity"] is None
+
+    sheet = admin_api.get("/api/v1/catalog/products/export/", {"company": kuwait.id})
+    assert sheet.status_code == 200
+    lines = sheet.content.decode("utf-8-sig").splitlines()
+    assert lines[0] == "Code,Name,Brand,Category,Unit,Price,Cost,Quantity,Main,SR1,SR2"
+    assert lines[1] == "MS-DL-R01-10W,Downlight 10W,,Recessed Down Light,PCS,4.5,2,10,7,3,"
+
+    seller = make_role("seller", "catalog.product.view")
+    api.force_authenticate(make_user((seller, kuwait, None)))
+    row = api.get("/api/v1/catalog/products/", {"company": kuwait.id}).json()["results"][0]
+    assert Decimal(row["stock_quantity"]) == 10 and row["average_cost"] is None
+    sheet = api.get("/api/v1/catalog/products/export/", {"company": kuwait.id})
+    assert "Cost" not in sheet.content.decode("utf-8-sig").splitlines()[0]
