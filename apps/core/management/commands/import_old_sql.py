@@ -19,6 +19,13 @@ Then, from the dump:
     manage.py import_old_sql <dump.sql> --dry-run          # do it all, then roll back
     manage.py import_old_sql <dump.sql> --yes [--date 2026-12-19]
 
+After going live, a newer dump brings the archive up to date without touching anything else:
+
+    manage.py import_old_sql <dump.sql> --archive-only [--dry-run]
+
+Only step 5 runs: the archive is replaced by the dump's. Products, customers, stock, invoices and
+every transaction made here stay exactly as they are.
+
 Everything happens in one transaction: if any step fails, nothing changes.
 """
 
@@ -30,7 +37,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.apps import apps
 from django.core.management.base import BaseCommand, CommandError
-from django.db import transaction
+from django.db import models, transaction
 from django.utils import timezone
 from django.utils.text import slugify
 
@@ -101,8 +108,15 @@ class Command(BaseCommand):
         parser.add_argument("--date", default=None, help="Opening date (default today).")
         parser.add_argument("--yes", action="store_true", help="Really do it.")
         parser.add_argument("--dry-run", action="store_true", help="Do it all, then roll back.")
+        parser.add_argument(
+            "--archive-only",
+            action="store_true",
+            help="Only replace the Previous system archive; nothing else here changes.",
+        )
 
     def handle(self, *args, **options):
+        if options["archive_only"]:
+            return self.refresh_archive(options)
         if not options["yes"] and not options["dry_run"]:
             raise CommandError("This deletes the data here. Run with --dry-run first, then --yes.")
         from auditlog.context import disable_auditlog
@@ -136,6 +150,48 @@ class Command(BaseCommand):
             self.stdout.write(f"  {key:<46} {value}")
         if not options["dry_run"]:
             self.stdout.write(self.style.SUCCESS("The previous system is in."))
+
+    def refresh_archive(self, options):
+        """Replace the archive with a newer dump's. Nothing else is read or written."""
+        from apps.organization.models import Company
+        from apps.reports.models import LegacyDocument
+
+        self.stdout.write("Reading the dump…")
+        self.dump = read_dump(options["dump"])
+        if not self.dump.count("products") or not self.dump.count("sales"):
+            raise CommandError("This file has no products or sales: is it the right dump?")
+        self.company = Company.objects.get(code=options["company"])
+        self.report = {}
+        # Product codes as the first import made them (two products could share a code there).
+        self.products, skus = {}, set()
+        for row in sorted(self.dump.rows("products"), key=lambda r: int(r["id"])):
+            code = text(row["code"])[:50]
+            sku = code or f"OLD-{row['id']}"
+            if sku.lower() in skus:
+                sku = f"{code[:42]}-{row['id']}"
+            skus.add(sku.lower())
+            unit = UNITS.get(row["unit_id"] or "", "PCS")
+            self.products[row["id"]] = (sku, cut(text(row["name"]) or sku, 200), unit)
+        old = LegacyDocument.objects.filter(company=self.company)
+        before = dict(old.values_list("kind").annotate(n=models.Count("id")))
+        try:
+            with transaction.atomic():
+                old.delete()
+                self.step("Archive", self.archive)
+                after = dict(
+                    LegacyDocument.objects.filter(company=self.company)
+                    .values_list("kind")
+                    .annotate(n=models.Count("id"))
+                )
+                if options["dry_run"]:
+                    raise _DryRun
+        except _DryRun:
+            self.stdout.write(self.style.WARNING("Dry run: everything was rolled back."))
+        for kind in sorted(set(before) | set(after)):
+            was, now = before.get(kind, 0), after.get(kind, 0)
+            self.stdout.write(f"  {kind:<22} {was:>7} -> {now:>7}  ({now - was:+d})")
+        if not options["dry_run"]:
+            self.stdout.write(self.style.SUCCESS("The archive is up to date."))
 
     def step(self, label, method, *args):
         started = timezone.now()

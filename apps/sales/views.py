@@ -830,6 +830,7 @@ class LooseDeliveryViewSet(CompanyScopedModelViewSet):
         "all": "sales.delivery.view",
         "old": "sales.delivery.view",
         "give_back": "sales.delivery.create",
+        "adopt": "sales.delivery.create",
     }
     branch_lookup = "branch"
     branch_field = "branch"
@@ -877,6 +878,44 @@ class LooseDeliveryViewSet(CompanyScopedModelViewSet):
             _raise(exc)
         return Response(self.get_serializer(self.get_queryset().get(pk=pk)).data)
 
+    @action(detail=False, methods=["post"], url_path=r"old/(?P<doc>\d+)/adopt")
+    def adopt(self, request, doc=None):
+        """A delivery note of the previous system, made ready for a return. One written for an
+        invoice gives {"invoice": id}: its goods come back as a return on that invoice. One
+        without gives {"doc": note}: the note here to make the delivery note return on."""
+        from apps.access.services import companies_with
+        from apps.organization.models import Company
+        from apps.reports.models import LegacyDocument
+
+        from .services import adopt_old_delivery, adopt_old_invoice
+
+        company = Company.objects.filter(pk=request.query_params.get("company") or 0).first()
+        if company is None:
+            raise ValidationError({"company": "Choose the company."})
+        user = request.user
+        if not user.is_superuser and company.pk not in companies_with(
+            user, "sales.delivery.create"
+        ):
+            raise PermissionDenied("You can't make delivery note returns.")
+        document = LegacyDocument.objects.filter(company=company, kind="delivery", pk=doc).first()
+        if document is None:
+            raise NotFound()
+        sale_number = str((document.details or {}).get("invoice") or "").strip()
+        sale = (
+            LegacyDocument.objects.filter(
+                company=company, kind="sale", number__iexact=sale_number
+            ).first()
+            if sale_number
+            else None
+        )
+        try:
+            if sale is not None:
+                return Response({"invoice": adopt_old_invoice(sale, user).pk})
+            note = adopt_old_delivery(document, user)
+        except SalesError as exc:
+            _raise(exc)
+        return Response({"doc": self.get_serializer(self.get_queryset().get(pk=note.pk)).data})
+
     @action(detail=False, methods=["delete"], url_path=r"old/(?P<doc>\d+)")
     def old(self, request, doc=None):
         """Delete a delivery note of the previous system (administrators only). It is history:
@@ -918,6 +957,12 @@ class LooseDeliveryViewSet(CompanyScopedModelViewSet):
         if (params.get("branch") or "").isdigit():
             linked = linked.filter(invoice__branch_id=int(params["branch"]))
         old = LegacyDocument.objects.filter(company=company, kind=LegacyDocument.Kind.DELIVERY)
+        # One brought here for a return shows once, as the note it now is.
+        old = old.exclude(
+            number__in=LooseDeliveryNote.objects.filter(company=company, from_old=True).values(
+                "number"
+            )
+        )
 
         def stores_of(branch_ids):
             names = Warehouse.objects.filter(company=company, branch__in=branch_ids)

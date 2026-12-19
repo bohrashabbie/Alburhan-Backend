@@ -466,9 +466,27 @@ def _return_moves(company, note, user, why: str) -> None:
         entry[1] += row.quantity
         entry[2] += row.value
     for first, quantity, value in out.values():
-        if quantity >= 0:
+        if quantity == 0:
             continue
         try:
+            if quantity > 0:
+                # A note of the previous system only ever had returns: they are taken out again.
+                move(
+                    company,
+                    first.warehouse,
+                    first.product,
+                    first.status,
+                    -quantity,
+                    on_date=note.date,
+                    move_type=StockMove.MoveType.ISSUE,
+                    affects_cost=True,
+                    reference=note.number,
+                    source=note,
+                    note=why,
+                    user=user,
+                    allow_negative=True,
+                )
+                continue
             move(
                 company,
                 first.warehouse,
@@ -595,6 +613,82 @@ def take_back_loose_delivery(note, user=None, why: str = "") -> None:
         note.save(update_fields=["journal_entry"])
 
 
+def _old_customer(company, party: str, phone: str, user=None):
+    """The customer of a previous-system document: found by phone, then by name, else made."""
+    from apps.partners.models import Customer
+
+    phone = (phone or "").strip()
+    party = (party or "").strip() or phone or "Walk-in customer"
+    customers = Customer.objects.filter(company=company)
+    customer = (customers.filter(mobile=phone).first() if phone else None) or customers.filter(
+        name__iexact=party
+    ).first()
+    if customer is None:
+        customer = Customer.objects.create(
+            company=company,
+            code=next_document_number(company, "CUS", yearly=False),
+            name=party,
+            mobile=phone,
+            created_by=user,
+            updated_by=user,
+        )
+    return customer
+
+
+@transaction.atomic
+def adopt_old_delivery(document, user=None):
+    """Bring a delivery note of the previous system here (one written without an invoice) so
+    that its goods can be returned. Made once, with the same number; no stock is taken out,
+    because the goods left before the move."""
+    from apps.organization.models import Branch, Warehouse
+
+    from .models import LooseDeliveryLine, LooseDeliveryNote
+
+    company = document.company
+    existing = LooseDeliveryNote.objects.filter(
+        company=company, from_old=True, number=document.number
+    ).first()
+    if existing is not None:
+        return existing
+    details = document.details or {}
+    warehouse = Warehouse.objects.filter(company=company, name__iexact=document.warehouse).first()
+    if warehouse is None:
+        raise SalesError(f"The store of {document.number} ({document.warehouse}) is not here.")
+    found = []
+    for row in details.get("lines") or []:
+        code = str(row[0] or "").partition(" · ")[0].strip()
+        quantity = Decimal(str((row[1] if len(row) > 1 else 0) or 0))
+        if quantity <= 0:
+            continue
+        product = Product.objects.filter(sku__iexact=code).first()
+        if product is None:
+            raise SalesError(
+                f"{code} of {document.number} is not in the product list. Add it first."
+            )
+        found.append((product, quantity))
+    if not found:
+        raise SalesError(f"{document.number} has no products to return.")
+    note = LooseDeliveryNote.objects.create(
+        company=company,
+        number=document.number,
+        date=document.date or timezone.localdate(),
+        branch=warehouse.branch or Branch.objects.filter(company=company, is_active=True).first(),
+        warehouse=warehouse,
+        customer=_old_customer(company, document.party, document.phone, user),
+        attention_to=str(details.get("attention_to") or "")[:150],
+        project=str(details.get("project") or "")[:150],
+        notes=str(details.get("sale_note") or ""),
+        from_old=True,
+        created_by=user,
+        updated_by=user,
+    )
+    LooseDeliveryLine.objects.bulk_create(
+        LooseDeliveryLine(delivery=note, product=product, quantity=quantity, sequence=index)
+        for index, (product, quantity) in enumerate(found)
+    )
+    return note
+
+
 @transaction.atomic
 def adopt_old_invoice(document, user=None) -> Invoice:
     """Bring an invoice of the previous system here so that its goods can be returned in the
@@ -602,7 +696,6 @@ def adopt_old_invoice(document, user=None) -> Invoice:
     counted as paid and delivered, with no stock or accounts booked. `document` is the
     LegacyDocument of the sale."""
     from apps.organization.models import Branch, Warehouse
-    from apps.partners.models import Customer
 
     company = document.company
     existing = Invoice.objects.filter(
@@ -632,21 +725,7 @@ def adopt_old_invoice(document, user=None) -> Invoice:
     ).first()
     if branch is None:
         raise SalesError("This company has no branch.")
-    phone = (document.phone or "").strip()
-    party = (document.party or "").strip() or phone or "Walk-in customer"
-    customers = Customer.objects.filter(company=company)
-    customer = (customers.filter(mobile=phone).first() if phone else None) or customers.filter(
-        name__iexact=party
-    ).first()
-    if customer is None:
-        customer = Customer.objects.create(
-            company=company,
-            code=next_document_number(company, "CUS", yearly=False),
-            name=party,
-            mobile=phone,
-            created_by=user,
-            updated_by=user,
-        )
+    customer = _old_customer(company, document.party, document.phone, user)
     decimals = currency_decimals(company.currency_id)
     goods = sum((Decimal(str(row[4] or 0)) for row in rows), ZERO)
     shipping = Decimal(str(details.get("shipping") or 0))

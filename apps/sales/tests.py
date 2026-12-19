@@ -1396,3 +1396,46 @@ def test_old_invoice_goods_can_be_returned(admin_api, kuwait, stocked, showroom1
     assert posted.status_code == 200, posted.json()
     assert StockMove.objects.count() == moves_before + 1
     assert Invoice.objects.get(pk=invoice["id"]).status == "history"
+
+
+def test_old_delivery_note_can_be_returned(admin_api, kuwait, stocked, downlight):
+    """A delivery note of the previous system (no invoice) is brought here without touching
+    stock; its return puts the goods in, and deleting it takes them out again."""
+    from apps.inventory.models import StockMove
+    from apps.reports.models import LegacyDocument
+
+    doc = LegacyDocument.objects.create(
+        company=kuwait,
+        kind="delivery",
+        number="dn-20261217104251",
+        date=date(2026, 12, 17),
+        party="Hamad",
+        phone="55501234",
+        warehouse=stocked.name,
+        details={"lines": [[f"{downlight.sku} · Down light", 5, "pc"]]},
+    )
+    base = "/api/v1/sales/loose-deliveries/"
+    before = StockMove.objects.count()
+    made = admin_api.post(f"{base}old/{doc.pk}/adopt/?company={kuwait.id}")
+    assert made.status_code == 200, made.json()
+    note = made.json()["doc"]
+    assert note["number"] == "dn-20261217104251" and note["from_old"] is True
+    assert StockMove.objects.count() == before
+    again = admin_api.post(f"{base}old/{doc.pk}/adopt/?company={kuwait.id}").json()["doc"]
+    assert again["id"] == note["id"]
+    listed = admin_api.get(f"{base}all/?company={kuwait.id}&search=dn-20261217104251").json()
+    assert [row["source"] for row in listed["results"]] == ["loose"]
+
+    back = admin_api.post(
+        f"{base}{note['id']}/return/",
+        {"date": "2026-12-20", "quantities": {str(note["lines"][0]["id"]): "2"}},
+        format="json",
+    )
+    assert back.status_code == 200, back.json()
+    moves = StockMove.objects.order_by("id")
+    assert moves.count() == before + 1 and moves.last().quantity == 2
+    assert admin_api.delete(f"{base}{note['id']}/").status_code == 204
+    assert StockMove.objects.count() == before + 2
+    assert StockMove.objects.order_by("id").last().quantity == -2
+    listed = admin_api.get(f"{base}all/?company={kuwait.id}&search=dn-20261217104251").json()
+    assert [row["source"] for row in listed["results"]] == ["old"]

@@ -352,6 +352,9 @@ class LooseDeliveryNote(CompanyScopedModel):
     project = models.CharField(max_length=150, blank=True)
     address = models.TextField(blank=True)
     notes = models.TextField(blank=True)
+    # A note of the previous system brought here so its goods can be returned: its goods left
+    # the store before the move, so it takes nothing out of stock itself.
+    from_old = models.BooleanField(default=False, db_default=False, editable=False)
     journal_entry = models.ForeignKey(
         "accounting.JournalEntry",
         on_delete=models.SET_NULL,

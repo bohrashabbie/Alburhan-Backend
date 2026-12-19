@@ -1044,10 +1044,11 @@ class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
             "notes",
             "prepared_by_name",
             "returns",
+            "from_old",
             "lines",
             *AUDIT_FIELDS,
         ]
-        read_only_fields = ["number", *AUDIT_FIELDS]
+        read_only_fields = ["number", "from_old", *AUDIT_FIELDS]
 
     def validate(self, attrs):
         get = lambda name: attrs.get(name, getattr(self.instance, name, None))  # noqa: E731
@@ -1121,7 +1122,7 @@ class LooseDeliveryNoteSerializer(serializers.ModelSerializer):
             note = super().update(instance, validated_data)
             if lines is not None:
                 self._save_lines(note, lines)
-            if moved:
+            if moved and not note.from_old:
                 issue_loose_delivery(note, self._user())
         except SalesError as exc:
             raise serializers.ValidationError({exc.field or "detail": exc.message}) from exc
