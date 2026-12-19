@@ -107,7 +107,14 @@ class QuotationViewSet(BranchDocumentViewSet):
         "xlsx": "sales.quotation.view",
     }
     filterset_class = QuotationFilter
-    search_fields = ["number", "reference", "customer__name", "customer__code"]
+    search_fields = [
+        "number",
+        "reference",
+        "customer__name",
+        "customer__code",
+        "customer__mobile",
+        "customer__phone",
+    ]
     ordering_fields = ["date", "number", "total", "created_at"]
 
     @action(detail=True, methods=["get"])
@@ -250,7 +257,14 @@ class InvoiceViewSet(BranchDocumentViewSet):
     permission_resource = "sales.invoice"
     action_permissions = {"post": "sales.invoice.post", "cancel": "sales.invoice.cancel"}
     filterset_class = InvoiceFilter
-    search_fields = ["number", "reference", "customer__name", "customer__code"]
+    search_fields = [
+        "number",
+        "reference",
+        "customer__name",
+        "customer__code",
+        "customer__mobile",
+        "customer__phone",
+    ]
     ordering_fields = ["date", "number", "total", "due_date", "created_at"]
 
     def perform_destroy(self, instance):
@@ -314,7 +328,13 @@ class DeliveryViewSet(CompanyScopedModelViewSet):
     branch_lookup = "invoice__branch"
     filterset_class = DeliveryFilter
     ordering_fields = ["date", "number", "scheduled_date", "created_at"]
-    search_fields = ["number", "invoice__number", "invoice__customer__name", "delivered_to"]
+    search_fields = [
+        "number",
+        "invoice__number",
+        "invoice__customer__name",
+        "invoice__customer__mobile",
+        "delivered_to",
+    ]
 
     def target_branch(self, data, instance=None):
         invoice = data.get("invoice", getattr(instance, "invoice", None))
@@ -365,7 +385,14 @@ class ReceiptViewSet(BranchDocumentViewSet):
     permission_resource = "sales.receipt"
     action_permissions = {"post": "sales.receipt.post"}
     filterset_class = ReceiptFilter
-    search_fields = ["number", "reference", "customer__name", "customer__code"]
+    search_fields = [
+        "number",
+        "reference",
+        "customer__name",
+        "customer__code",
+        "customer__mobile",
+        "customer__phone",
+    ]
     ordering_fields = ["date", "number", "amount", "created_at"]
 
     @action(detail=True, methods=["post"])
@@ -398,7 +425,7 @@ class CreditNoteViewSet(BranchDocumentViewSet):
     permission_resource = "sales.credit_note"
     action_permissions = {"post": "sales.credit_note.post"}
     filterset_class = CreditNoteFilter
-    search_fields = ["number", "invoice__number", "customer__name"]
+    search_fields = ["number", "invoice__number", "customer__name", "customer__mobile"]
 
     @action(detail=True, methods=["post"])
     def post(self, request, pk=None):

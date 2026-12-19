@@ -424,3 +424,16 @@ def test_carried_over_debt_is_not_counted_as_sales(admin_api, kuwait, booked, cu
         assert after[0]["periods"][period]["sale"] == before[0]["periods"][period]["sale"]
     assert after[1] == before[1]
     assert admin_api.get(f"{REPORTS}customer-balances/", query).json() != owed_before
+
+
+def test_old_documents_are_found_by_the_customers_phone(admin_api, kuwait):
+    from apps.reports.models import LegacyDocument
+
+    LegacyDocument.objects.create(
+        company=kuwait, kind="sale", number="inv-1", party="Ahmad", phone="98883330"
+    )
+    LegacyDocument.objects.create(company=kuwait, kind="sale", number="inv-2", party="Sara")
+    body = admin_api.get(
+        "/api/v1/reports/legacy-documents/", {"company": kuwait.id, "search": "9888 333"}
+    ).json()
+    assert [(row["number"], row["phone"]) for row in body["results"]] == [("inv-1", "98883330")]

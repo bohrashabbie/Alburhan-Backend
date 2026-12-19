@@ -31,6 +31,9 @@ class LegacyDocument(models.Model):
     number = models.CharField(max_length=80, blank=True, db_index=True)
     date = models.DateField(null=True, blank=True)
     party = models.CharField(max_length=200, blank=True, help_text=_("Customer or supplier."))
+    phone = models.CharField(
+        max_length=40, blank=True, db_index=True, help_text=_("The customer's phone number.")
+    )
     warehouse = models.CharField(max_length=200, blank=True)
     status = models.CharField(max_length=60, blank=True)
     payment_status = models.CharField(max_length=60, blank=True)

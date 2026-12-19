@@ -729,6 +729,7 @@ class Command(BaseCommand):
 
         d = self.dump
         customers = {row["id"]: text(row["name"]) for row in d.rows("customers")}
+        phones = {row["id"]: text(row["phone_number"]) for row in d.rows("customers")}
         suppliers = {row["id"]: text(row["name"]) for row in d.rows("suppliers")}
         stores = {row["id"]: text(row["name"]) for row in d.rows("warehouses")}
         people = {row["id"]: text(row["name"]) for row in d.rows("users")}
@@ -792,6 +793,8 @@ class Command(BaseCommand):
                     number=cut(text(number), 80),
                     date=day(row.get("created_at")),
                     party=cut(party or "", 200),
+                    # Shop staff look an old invoice up by the customer's phone number.
+                    phone=cut(phones.get(row.get("customer_id") or "", ""), 40),
                     warehouse=cut(warehouse or "", 200),
                     status=cut(status or "", 60),
                     payment_status=cut(payment or "", 60),

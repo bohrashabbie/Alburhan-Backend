@@ -402,7 +402,11 @@ class LegacyDocumentsView(ReportView):
             rows = rows.filter(kind=params["kind"])
         if params.get("search"):
             term = params["search"].strip()
-            rows = rows.filter(Q(number__icontains=term) | Q(party__icontains=term))
+            rows = rows.filter(
+                Q(number__icontains=term)
+                | Q(party__icontains=term)
+                | Q(phone__icontains=term.replace(" ", ""))
+            )
         date_from, date_to = (
             parse_date(params.get("date_from") or ""),
             parse_date(params.get("date_to") or ""),
@@ -434,6 +438,7 @@ class LegacyDocumentsView(ReportView):
                         "number": row.number,
                         "date": row.date.isoformat() if row.date else None,
                         "party": row.party,
+                        "phone": row.phone,
                         "warehouse": row.warehouse,
                         "status": row.status,
                         "payment_status": row.payment_status,
