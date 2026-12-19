@@ -919,6 +919,65 @@ def void_sale(sale: Sale, user, reason: str) -> Sale:
     return sale
 
 
+def give_back(sale: Sale, amount: Decimal, user) -> Decimal:
+    """Pay `amount` of a sale back to the customer the way it came in (latest payment first):
+    used when a paid sale is changed to a lower total. Returns what was given back."""
+    company = sale.company
+    accounts = _accounts(company)
+    today = timezone.localdate()
+    back = ZERO
+    payments = list(sale.payments.filter(amount__gt=0).select_related("receipt__journal"))
+    for payment in reversed(payments):
+        part = min(payment.amount, amount - back)
+        if part <= 0:
+            break
+        journal = payment.receipt.journal
+        if journal.default_account is None:
+            raise SalesError(f"Journal {journal.code} has no cash or bank account.")
+        description = f"Refund {sale.number} ({payment.get_method_display()}): invoice changed"
+        try:
+            entry = create_and_post(
+                company,
+                journal.code,
+                today,
+                [
+                    LineSpec(
+                        accounts.receivable,
+                        debit=part,
+                        customer=sale.customer,
+                        branch=sale.branch,
+                        description=description,
+                    ),
+                    LineSpec(
+                        journal.default_account,
+                        credit=part,
+                        branch=sale.branch,
+                        description=description,
+                    ),
+                ],
+                description=description,
+                reference=sale.number,
+                source_type=sale._meta.label_lower,
+                source_id=sale.pk,
+                user=user,
+            )
+        except PostingError as exc:
+            raise SalesError(exc.message) from exc
+        SalePayment.objects.create(
+            sale=sale,
+            method=payment.method,
+            amount=-part,
+            reference=payment.reference,
+            journal_entry=entry,
+        )
+        if payment.method == SalePayment.Method.GIFT:
+            GiftCard.objects.filter(company=company, code=payment.reference).update(
+                balance=models_f("balance") + part
+            )
+        back += part
+    return back
+
+
 # --- Coupons and gift cards -------------------------------------------------------------------
 
 

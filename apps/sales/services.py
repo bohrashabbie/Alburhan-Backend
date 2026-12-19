@@ -18,6 +18,7 @@ from apps.organization.services import currency_decimals, next_document_number
 
 from .models import (
     CreditNote,
+    DeliveryLine,
     DeliveryNote,
     Invoice,
     InvoiceLine,
@@ -243,7 +244,8 @@ def post_invoice(invoice: Invoice, user=None, allow_zero: bool = False) -> Invoi
         raise SalesError("The invoice total must be greater than zero.", "lines")
 
     accounts = _accounts(invoice.company)
-    invoice.number = next_document_number(invoice.company, "INV", invoice.date)
+    if not invoice.number:  # an edited invoice keeps its number
+        invoice.number = next_document_number(invoice.company, "INV", invoice.date)
     if invoice.due_date is None:
         terms = (
             invoice.customer.payment_terms_days
@@ -361,7 +363,8 @@ def post_delivery(delivery: DeliveryNote, user=None, negative_ok=frozenset()) ->
     if not lines:
         raise SalesError("Add at least one line.", "lines")
     accounts = _accounts(delivery.company)
-    delivery.number = next_document_number(delivery.company, "DN", delivery.date)
+    if not delivery.number:  # re-issued after its invoice was edited: same number
+        delivery.number = next_document_number(delivery.company, "DN", delivery.date)
     cost_total = ZERO
     for line in lines:
         invoice_line = InvoiceLine.objects.select_for_update().get(pk=line.invoice_line_id)
@@ -443,6 +446,234 @@ def delivery_status(invoice: Invoice) -> str:
     if delivered <= 0:
         return "pending"
     return "delivered" if delivered >= ordered else "partial"
+
+
+# --- Changing or deleting a posted invoice -------------------------------------------------------
+
+
+def _take_back_deliveries(invoice: Invoice, user, why: str) -> list[tuple[DeliveryNote, dict]]:
+    """Undo the posted deliveries of an invoice: the goods go back into the store they left, at
+    the cost they left at, and each delivery's cost entry is reversed. The delivery notes are
+    left empty and unposted, to be issued again or removed. [(note, {product id: quantity})]"""
+    from apps.accounting.services import reverse_entry
+
+    Move = StockMove
+    taken = []
+    notes = invoice.deliveries.filter(status=DeliveryNote.Status.POSTED).order_by("date", "id")
+    for note in notes.select_related("warehouse"):
+        quantities: dict[int, Decimal] = {}
+        for line in note.lines.select_related("invoice_line"):
+            product_id = line.invoice_line.product_id
+            quantities[product_id] = quantities.get(product_id, ZERO) + line.quantity
+        # What is still out on this note: its issues less anything already taken back (an
+        # invoice changed twice re-issues the same note).
+        out: dict[tuple, list] = {}
+        for row in Move.objects.filter(
+            source_type=note._meta.label_lower, source_id=note.pk
+        ).select_related("warehouse", "product", "product__uom"):
+            entry = out.setdefault(
+                (row.warehouse_id, row.product_id, row.status), [row, ZERO, ZERO]
+            )
+            entry[1] += row.quantity
+            entry[2] += row.value
+        for first, quantity, value in out.values():
+            if quantity >= 0:
+                continue
+            try:
+                move(
+                    invoice.company,
+                    first.warehouse,
+                    first.product,
+                    first.status,
+                    -quantity,
+                    on_date=note.date,
+                    move_type=Move.MoveType.RECEIPT,
+                    affects_cost=True,
+                    unit_cost=value / quantity,
+                    reference=note.number,
+                    source=note,
+                    note=why,
+                    user=user,
+                )
+            except StockError as exc:
+                raise SalesError(exc.message, exc.field) from exc
+        if note.journal_entry_id:
+            try:
+                reverse_entry(note.journal_entry, note.date, user, f"{why}: {note.number}")
+            except PostingError as exc:
+                raise SalesError(exc.message) from exc
+        note.lines.all().delete()
+        note.journal_entry = None
+        note.status = DeliveryNote.Status.DRAFT
+        note.updated_by = user
+        note.save()
+        taken.append((note, quantities))
+    return taken
+
+
+def _amendable(invoice: Invoice) -> None:
+    if invoice.status not in (
+        Invoice.Status.POSTED,
+        Invoice.Status.PARTIALLY_PAID,
+        Invoice.Status.PAID,
+    ):
+        raise SalesError("Only a posted invoice can be changed this way.")
+    if invoice.credit_notes.exists():
+        raise SalesError("This invoice has a return; it can no longer be changed.")
+    if invoice.lines.filter(product__sku="OPENING-BALANCE").exists():
+        raise SalesError("A balance brought over from the previous system can't be changed.")
+
+
+@transaction.atomic
+def open_for_change(invoice: Invoice, user=None) -> dict:
+    """First half of editing a posted invoice: its goods come back into stock, its entry is
+    reversed and it is a draft again (same number). Returns what `close_after_change` needs.
+    Both halves run in one transaction with the change itself in between."""
+    from apps.accounting.services import reverse_entry
+
+    invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
+    _amendable(invoice)
+    stock_lines = [
+        ln
+        for ln in invoice.lines.select_related("product")
+        if ln.product.product_type == Product.ProductType.STOCK
+    ]
+    delivered_all = bool(stock_lines) and all(
+        ln.delivered_quantity >= ln.quantity for ln in stock_lines
+    )
+    taken = _take_back_deliveries(invoice, user, f"Invoice {invoice.number} changed")
+    if invoice.journal_entry_id:
+        try:
+            reverse_entry(
+                invoice.journal_entry, invoice.date, user, f"Invoice {invoice.number} changed"
+            )
+        except PostingError as exc:
+            raise SalesError(exc.message) from exc
+    state = {
+        "taken": taken,
+        "delivered_all": delivered_all,
+        "posted_at": invoice.posted_at,
+        "customer": invoice.customer_id,
+    }
+    invoice.journal_entry = None
+    invoice.status = Invoice.Status.DRAFT
+    invoice.save(update_fields=["journal_entry", "status"])
+    return state
+
+
+@transaction.atomic
+def close_after_change(invoice: Invoice, state: dict, user=None) -> Invoice:
+    """Second half: the changed invoice is booked again under its own number, the goods leave
+    the stores they left before (anything added leaves the first of them), and what was paid
+    stays on it."""
+    invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
+    if invoice.amount_paid > 0 and invoice.customer_id != state["customer"]:
+        raise SalesError("This invoice has payments: the customer can't be changed.", "customer")
+    invoice = post_invoice(invoice, user)
+    if state["posted_at"]:
+        invoice.posted_at = state["posted_at"]
+    sale = getattr(invoice, "pos_sale", None)
+    if invoice.total < invoice.amount_paid:
+        if sale is None:
+            raise SalesError(
+                f"{invoice.amount_paid} is already paid on this invoice: the total can't go "
+                "below that. For goods coming back, make a return.",
+                "lines",
+            )
+        # A till sale: the difference goes back to the customer the way it was paid.
+        from apps.pos.services import give_back
+
+        invoice.amount_paid -= give_back(sale, invoice.amount_paid - invoice.total, user)
+    _refresh_invoice_status(invoice)
+    invoice.save()
+
+    taken = state["taken"]
+    left = {note.pk: dict(quantities) for note, quantities in taken}
+    picked: dict[int, list[DeliveryLine]] = {note.pk: [] for note, _ in taken}
+    for line in invoice.lines.select_related("product"):
+        if line.product.product_type != Product.ProductType.STOCK:
+            continue
+        remaining = line.quantity
+        for note, _ in taken:
+            take = min(remaining, left[note.pk].get(line.product_id, ZERO))
+            if take > 0:
+                picked[note.pk].append(
+                    DeliveryLine(delivery=note, invoice_line=line, quantity=take)
+                )
+                left[note.pk][line.product_id] -= take
+                remaining -= take
+        if remaining > 0 and state["delivered_all"] and taken:
+            first = taken[0][0]
+            mine = next((row for row in picked[first.pk] if row.invoice_line_id == line.pk), None)
+            if mine:
+                mine.quantity += remaining
+            else:
+                picked[first.pk].append(
+                    DeliveryLine(delivery=first, invoice_line=line, quantity=remaining)
+                )
+    everything = frozenset(invoice.lines.values_list("product_id", flat=True))
+    for note, _ in taken:
+        if not picked[note.pk]:
+            # Nothing of the changed invoice leaves this store any more.
+            from apps.pos.models import Sale
+
+            others = [other for other, _ in taken if other.pk != note.pk and picked[other.pk]]
+            Sale.objects.filter(delivery=note).update(delivery=others[0] if others else None)
+            note.delete()
+            continue
+        DeliveryLine.objects.bulk_create(picked[note.pk])
+        post_delivery(note, user, negative_ok=everything)
+    if sale is not None:
+        sale.customer_id = invoice.customer_id
+        sale.subtotal, sale.tax_total, sale.total = (
+            invoice.subtotal,
+            invoice.tax_total,
+            invoice.total,
+        )
+        sale.stock_sources = [
+            {
+                "product": row.invoice_line.product_id,
+                "sku": row.invoice_line.product.sku,
+                "warehouse": row.delivery.warehouse_id,
+                "warehouse_name": row.delivery.warehouse.name,
+                "quantity": _qty(row.quantity),
+                "delivery": row.delivery.number,
+            }
+            for row in DeliveryLine.objects.filter(
+                delivery__invoice=invoice, delivery__status=DeliveryNote.Status.POSTED
+            ).select_related("invoice_line__product", "delivery__warehouse")
+        ]
+        sale.updated_by = user
+        sale.save()
+    return invoice
+
+
+@transaction.atomic
+def remove_invoice(invoice: Invoice, on_date: date, user=None) -> Invoice:
+    """Delete a posted invoice the way the previous system did: delivered goods come back into
+    their stores and the invoice is cancelled with its entry reversed. An invoice with payments
+    is not removed this way (a till sale is voided, which also gives the money back)."""
+    invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
+    if invoice.status == Invoice.Status.DRAFT:
+        invoice.delete()
+        return invoice
+    _amendable(invoice)
+    if (
+        invoice.amount_paid > 0
+        or invoice.allocations.filter(receipt__status=Receipt.Status.POSTED).exists()
+    ):
+        raise SalesError(
+            "This invoice has payments. Make a return for it instead, so the money is accounted for."
+        )
+    from apps.pos.models import Sale
+
+    for note, _ in _take_back_deliveries(invoice, user, f"Invoice {invoice.number} deleted"):
+        Sale.objects.filter(delivery=note).update(delivery=None)
+        note.delete()
+    invoice.lines.update(delivered_quantity=ZERO)
+    invoice.status = Invoice.Status.POSTED
+    invoice.save(update_fields=["status"])
+    return cancel_invoice(invoice, on_date, user)
 
 
 # --- Receipts -----------------------------------------------------------------------------------

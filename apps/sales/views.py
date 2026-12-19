@@ -1,5 +1,8 @@
 import django_filters
-from django.db.models import Prefetch
+from django.db import transaction
+from django.db.models import Prefetch, ProtectedError
+from django.utils import timezone
+from django.utils.dateparse import parse_date
 from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
@@ -33,14 +36,17 @@ from .models import (
 from .services import (
     SalesError,
     cancel_invoice,
+    close_after_change,
     convert_quotation,
     customer_balance,
     freeze_quotation,
+    open_for_change,
     post_credit_note,
     post_delivery,
     post_invoice,
     post_receipt,
     release_quotation_stock,
+    remove_invoice,
     send_quotation,
 )
 
@@ -267,6 +273,9 @@ class InvoiceViewSet(BranchDocumentViewSet):
         "post": "sales.invoice.post",
         "cancel": "sales.invoice.cancel",
         "everything": "sales.invoice.view",
+        "amend": "sales.invoice.update",
+        "remove": "sales.invoice.delete",
+        "old": "sales.invoice.view",
     }
     filterset_class = InvoiceFilter
     search_fields = [
@@ -293,7 +302,6 @@ class InvoiceViewSet(BranchDocumentViewSet):
 
         from django.db.models import DateField, F, IntegerField, Q, Value
         from django.db.models.functions import Coalesce
-        from django.utils.dateparse import parse_date
 
         from apps.organization.models import Company, Warehouse
         from apps.reports.models import LegacyDocument
@@ -447,6 +455,96 @@ class InvoiceViewSet(BranchDocumentViewSet):
         except SalesError as exc:
             _raise(exc)
         return Response(self._fresh(pk))
+
+    @action(detail=True, methods=["patch"])
+    def amend(self, request, pk=None):
+        """Change a posted invoice in place, as the previous system allowed: its goods come
+        back, the changes are saved and it is booked and delivered again under its number."""
+        invoice = self.get_object()
+        try:
+            with transaction.atomic():
+                state = open_for_change(invoice, request.user)
+                invoice.refresh_from_db()
+                data = {
+                    key: value
+                    for key, value in request.data.items()
+                    if key not in ("company", "branch", "currency", "exchange_rate")
+                }
+                serializer = self.get_serializer(invoice, data=data, partial=True)
+                serializer.is_valid(raise_exception=True)
+                serializer.save(updated_by=request.user)
+                close_after_change(invoice, state, request.user)
+        except SalesError as exc:
+            _raise(exc)
+        except ProtectedError:
+            raise ValidationError(
+                {"detail": "A line of this invoice is used elsewhere and can't be replaced."}
+            ) from None
+        return Response(self._fresh(pk))
+
+    @action(detail=True, methods=["post"])
+    def remove(self, request, pk=None):
+        """Delete an invoice, posted or not: goods delivered come back into stock."""
+        invoice = self.get_object()
+        if not is_company_admin(request.user, invoice.company_id):
+            raise PermissionDenied("Only an administrator can delete invoices.")
+        try:
+            remove_invoice(invoice, timezone.localdate(), request.user)
+        except SalesError as exc:
+            _raise(exc)
+        return Response(status=204)
+
+    @action(detail=False, methods=["patch", "delete"], url_path=r"old/(?P<doc>\d+)")
+    def old(self, request, doc=None):
+        """Correct or delete an invoice of the previous system (administrators only). It is
+        history: stock and accounts are not touched. One that still carries an unpaid balance
+        here takes that balance with it when deleted, unless money was already taken on it."""
+        from apps.organization.models import Company
+        from apps.reports.models import LegacyDocument
+        from apps.reports.services import OPENING_SKU
+
+        company = Company.objects.filter(pk=request.query_params.get("company") or 0).first()
+        if company is None:
+            raise ValidationError({"company": "Choose the company."})
+        if not is_company_admin(request.user, company.pk):
+            raise PermissionDenied("Only an administrator can change old invoices.")
+        document = LegacyDocument.objects.filter(company=company, kind="sale", pk=doc).first()
+        if document is None:
+            raise NotFound()
+        if request.method == "DELETE":
+            carried = (
+                Invoice.objects.filter(
+                    company=company,
+                    reference=document.number,
+                    lines__product__sku=OPENING_SKU,
+                )
+                .exclude(status=Invoice.Status.CANCELLED)
+                .first()
+            )
+            try:
+                with transaction.atomic():
+                    if carried is not None:
+                        if carried.amount_paid > 0:
+                            raise SalesError(
+                                "Money was already taken here on this old invoice; it can't be deleted."
+                            )
+                        cancel_invoice(carried, timezone.localdate(), request.user)
+                    document.delete()
+            except SalesError as exc:
+                _raise(exc)
+            return Response(status=204)
+        for field, limit in (("party", 200), ("phone", 40)):
+            if field in request.data:
+                setattr(document, field, str(request.data[field] or "").strip()[:limit])
+        if request.data.get("date"):
+            day = parse_date(str(request.data["date"]))
+            if day is None:
+                raise ValidationError({"date": "Give a date."})
+            document.date = day
+        if "note" in request.data:
+            document.details = {**document.details, "sale_note": str(request.data["note"] or "")}
+        document.save()
+        return Response({"id": -document.pk, "number": document.number})
 
 
 class DeliveryFilter(django_filters.FilterSet):

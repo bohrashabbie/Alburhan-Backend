@@ -849,3 +849,40 @@ def test_till_takes_the_price_the_salesperson_types(
     unpriced = sell()
     assert unpriced.status_code == 400 and "type the price" in str(unpriced.json())
     assert sell(unit_price="3").status_code == 201
+
+
+def test_a_till_sale_is_changed_afterwards(admin_api, kuwait, register, shift, downlight):
+    """Editing a paid till sale: stock follows, more goods leave a balance to pay, fewer goods
+    give money back the way it was paid."""
+    from apps.sales.models import Invoice
+
+    sale = admin_api.post(
+        f"{SALES}checkout/",
+        cart(
+            shift["id"],
+            [{"product": downlight.id, "quantity": "2"}],
+            [{"method": "cash", "amount": "9"}],
+        ),
+        format="json",
+    )
+    assert sale.status_code == 201, sale.json()
+    sale = sale.json()
+    assert qty(register.warehouse, downlight) == Decimal(18)
+    url = f"/api/v1/sales/invoices/{sale['invoice']}/amend/"
+    row = {"product": downlight.id, "unit_price": "4.500", "discount_percent": "0", "tax_rate": "0"}
+
+    more = admin_api.patch(url, {"lines": [{**row, "quantity": "5"}]}, format="json")
+    assert more.status_code == 200, more.json()
+    assert more.json()["number"] == sale["number"]
+    assert more.json()["total"] == "22.500" and more.json()["amount_due"] == "13.500"
+    assert qty(register.warehouse, downlight) == Decimal(15)
+    assert Sale.objects.get(pk=sale["id"]).total == Decimal("22.500")
+
+    fewer = admin_api.patch(url, {"lines": [{**row, "quantity": "1"}]}, format="json")
+    assert fewer.status_code == 200, fewer.json()
+    assert fewer.json()["total"] == "4.500" and fewer.json()["status"] == "paid"
+    assert qty(register.warehouse, downlight) == Decimal(19)
+    invoice = Invoice.objects.get(pk=sale["invoice"])
+    assert invoice.amount_paid == Decimal("4.500")
+    paid = [p.amount for p in Sale.objects.get(pk=sale["id"]).payments.order_by("id")]
+    assert paid == [Decimal("9.000"), Decimal("-4.500")]

@@ -886,3 +886,111 @@ def test_one_invoice_list_holds_old_and_new_invoices(
     seller = make_role("seller", "sales.invoice.view")
     api.force_authenticate(make_user((seller, kuwait, showroom2)))
     assert [row["number"] for row in api.get(url, query).json()["results"]] == ["inv-8"]
+
+
+# --- Changing and deleting posted invoices, as the previous system allowed -----------------------
+
+
+def test_posted_invoice_is_changed_in_place_and_deleted(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    from apps.inventory.models import ProductCost
+
+    invoice = post_invoice(
+        admin_api, kuwait, showroom1, customer, [line(downlight, "10", "5")], warehouse=stocked.id
+    )
+    note = admin_api.post(
+        DN,
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "invoice": invoice["id"],
+            "warehouse": stocked.id,
+            "lines": [{"invoice_line": invoice["lines"][0]["id"], "quantity": "10"}],
+        },
+        format="json",
+    ).json()
+    assert admin_api.post(f"{DN}{note['id']}/post/").status_code == 200
+    assert qty(stocked, downlight) == 40
+
+    changed = admin_api.patch(
+        f"{INV}{invoice['id']}/amend/", {"lines": [line(downlight, "4", "6")]}, format="json"
+    )
+    assert changed.status_code == 200, changed.json()
+    body = changed.json()
+    assert body["number"] == invoice["number"] and body["total"] == "24.000"
+    assert body["status"] == "posted" and body["delivery_status"] == "delivered"
+    assert qty(stocked, downlight) == 46
+    cost = ProductCost.objects.get(company=kuwait, product=downlight)
+    assert (cost.quantity, cost.value) == (Decimal(46), Decimal("92.000"))
+    # The books: one receivable of 24 is left, and stock is down by the 4 pieces' cost.
+    from django.db.models import Sum
+
+    from apps.accounting.models import AccountingSettings, JournalLine
+
+    accounts = AccountingSettings.objects.get(company=kuwait)
+
+    def balance(account):
+        sums = JournalLine.objects.filter(
+            entry__company=kuwait, entry__status="posted", account=account
+        ).aggregate(d=Sum("debit", default=Decimal(0)), c=Sum("credit", default=Decimal(0)))
+        return sums["d"] - sums["c"]
+
+    assert balance(accounts.receivable) == Decimal("24.000")
+    assert balance(accounts.inventory) == Decimal("-8.000")  # 4 × 2.000 out
+
+    # Deleting it brings the goods back and cancels it.
+    assert admin_api.post(f"{INV}{invoice['id']}/remove/").status_code == 204
+    assert qty(stocked, downlight) == 50
+    assert Invoice.objects.get(pk=invoice["id"]).status == "cancelled"
+    assert balance(accounts.receivable) == 0 and balance(accounts.inventory) == 0
+
+
+def test_paid_invoice_total_cannot_go_below_what_is_paid_and_is_not_deleted(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    invoice = post_invoice(admin_api, kuwait, showroom1, customer, [line(downlight, "10", "5")])
+    receipt = admin_api.post(
+        RCT,
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "branch": showroom1.id,
+            "currency": "KWD",
+            "customer": customer.id,
+            "journal": Journal.objects.get(company=kuwait, code="CS").id,
+            "amount": "30.000",
+            "allocations": [{"invoice": invoice["id"], "amount": "30.000"}],
+        },
+        format="json",
+    )
+    assert receipt.status_code == 201, receipt.json()
+    assert admin_api.post(f"{RCT}{receipt.json()['id']}/post/").status_code == 200
+
+    lower = admin_api.patch(
+        f"{INV}{invoice['id']}/amend/", {"lines": [line(downlight, "4", "5")]}, format="json"
+    )
+    assert lower.status_code == 400 and "paid" in lower.json()["fields"]["lines"]
+    assert Invoice.objects.get(pk=invoice["id"]).total == Decimal("50.000")  # nothing changed
+
+    higher = admin_api.patch(
+        f"{INV}{invoice['id']}/amend/", {"lines": [line(downlight, "12", "5")]}, format="json"
+    )
+    assert higher.status_code == 200, higher.json()
+    assert higher.json()["status"] == "partially_paid" and higher.json()["amount_due"] == "30.000"
+    assert admin_api.post(f"{INV}{invoice['id']}/remove/").status_code == 400
+
+
+def test_old_system_invoice_is_corrected_and_deleted_by_an_administrator(admin_api, kuwait, books):
+    from apps.reports.models import LegacyDocument
+
+    doc = LegacyDocument.objects.create(
+        company=kuwait, kind="sale", number="inv-9", party="Sara", phone="1", total=9, paid=9, due=0
+    )
+    url = f"{INV}old/{doc.pk}/?company={kuwait.id}"
+    fixed = admin_api.patch(url, {"party": "Sara Ali", "phone": "98883330"}, format="json")
+    assert fixed.status_code == 200, fixed.json()
+    doc.refresh_from_db()
+    assert (doc.party, doc.phone) == ("Sara Ali", "98883330")
+    assert admin_api.delete(url).status_code == 204
+    assert not LegacyDocument.objects.filter(pk=doc.pk).exists()
