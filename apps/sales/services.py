@@ -321,9 +321,9 @@ def cancel_invoice(invoice: Invoice, on_date: date, user=None) -> Invoice:
             "Only posted, unpaid invoices can be cancelled. Use a credit note otherwise."
         )
     if invoice.deliveries.filter(status=DeliveryNote.Status.POSTED).exists():
-        raise SalesError("Goods have been delivered on this invoice; use a credit note instead.")
+        raise SalesError("Goods have been delivered on this invoice; make a return instead.")
     if invoice.allocations.filter(receipt__status=Receipt.Status.POSTED).exists():
-        raise SalesError("Payments are allocated to this invoice; use a credit note instead.")
+        raise SalesError("Payments are allocated to this invoice; make a return instead.")
     try:
         reverse_entry(invoice.journal_entry, on_date, user, f"Cancel invoice {invoice.number}")
     except PostingError as exc:
@@ -552,10 +552,10 @@ def post_credit_note(note: CreditNote, user=None) -> CreditNote:
         .get(pk=note.pk)
     )
     if note.status != CreditNote.Status.DRAFT:
-        raise SalesError("This credit note has already been posted.")
+        raise SalesError("This return has already been posted.")
     invoice = Invoice.objects.select_for_update().get(pk=note.invoice_id)
     if invoice.status in (Invoice.Status.DRAFT, Invoice.Status.CANCELLED):
-        raise SalesError("Credit notes need a posted invoice.", "invoice")
+        raise SalesError("Returns need a posted invoice.", "invoice")
     lines = list(note.lines.select_related("invoice_line", "product", "product__uom"))
     if not lines:
         raise SalesError("Add at least one line.", "lines")
@@ -601,7 +601,7 @@ def post_credit_note(note: CreditNote, user=None) -> CreditNote:
         invoice_line.save(update_fields=["returned_quantity"])
         line.save(update_fields=["net_amount", "tax_amount", "total_amount"])
     if note.total > invoice.amount_due + invoice.amount_paid:
-        raise SalesError("The credit note is larger than the invoice.", "lines")
+        raise SalesError("The return is larger than the invoice.", "lines")
 
     returns_account = accounts.sales_returns or accounts.sales
     journal_lines = [
@@ -635,7 +635,7 @@ def post_credit_note(note: CreditNote, user=None) -> CreditNote:
         "SI",
         note.date,
         journal_lines,
-        f"Credit note {note.number} · invoice {invoice.number}",
+        f"Return {note.number} · invoice {invoice.number}",
         note.number,
         note,
         note.currency_id,

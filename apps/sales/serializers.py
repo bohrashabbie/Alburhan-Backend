@@ -4,7 +4,6 @@ from django.db import transaction
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from apps.access.services import companies_with
 from apps.catalog.models import Product
 from apps.catalog.services import spec_text
 from apps.core.fields import PercentSerializerField
@@ -222,7 +221,6 @@ class SalesDocumentSerializer(serializers.ModelSerializer):
         if currency is not None and currency.code == company.currency_id:
             attrs["exchange_rate"] = Decimal(1)
 
-        max_discount = self._max_discount(company)
         for number, line in enumerate(attrs.get("lines") or [], start=1):
             where = f"Line {number}"
             product: Product = line["product"]
@@ -244,30 +242,12 @@ class SalesDocumentSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError(
                     {"lines": f"{where}: discount must be between 0 and 100%."}
                 )
-            if discount > max_discount:
-                raise serializers.ValidationError(
-                    {
-                        "lines": f"{where}: the most you can give is {max_discount.normalize():f}%. "
-                        "A bigger discount needs a manager's approval: ask a manager to set it."
-                    }
-                )
             tax = line.get("tax_rate") or ZERO
             if tax < 0 or tax > 100:
                 raise serializers.ValidationError(
                     {"lines": f"{where}: VAT must be between 0 and 100%."}
                 )
         return attrs
-
-    def _max_discount(self, company) -> Decimal:
-        from .services import _settings
-
-        request = self.context.get("request")
-        user = getattr(request, "user", None)
-        if user and (
-            user.is_superuser or company.pk in companies_with(user, "sales.discount.approve")
-        ):
-            return Decimal(100)
-        return _settings(company).max_line_discount_percent
 
     def _save_lines(self, document, lines):
         document.lines.all().delete()

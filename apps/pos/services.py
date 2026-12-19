@@ -475,12 +475,6 @@ def today_summary(register: Register) -> dict:
     }
 
 
-def _max_discount(company, user) -> Decimal:
-    if user.is_superuser or company.pk in companies_with(user, "sales.discount.approve"):
-        return Decimal(100)
-    return _settings(company).max_line_discount_percent
-
-
 def _check_payments(
     payments: list[dict], total: Decimal, allow_due: bool = False
 ) -> tuple[Decimal, Decimal]:
@@ -560,7 +554,6 @@ def make_sale(
         raise PosError(f"The price list must be in {company.currency_id}.", "lines")
 
     tax_rate = _settings(company).default_tax_rate
-    max_discount = _max_discount(company, user)
     if sample and not (
         user.is_superuser or company.pk in companies_with(user, "sales.discount.approve")
     ):
@@ -571,9 +564,7 @@ def make_sale(
         shipping = ZERO  # a sample invoice totals zero
     coupon_row = usable_coupon(company, coupon, today, lock=True) if coupon.strip() else None
     if coupon_row is not None:
-        # Approved when the coupon was made: it lifts the cashier's ceiling and every line gets
-        # at least the coupon's discount.
-        max_discount = max(max_discount, coupon_row.discount_percent)
+        # Every line gets at least the coupon's discount.
         for line in lines:
             line["discount_percent"] = max(
                 line.get("discount_percent") or ZERO, coupon_row.discount_percent
@@ -629,10 +620,6 @@ def make_sale(
             discount = (amount_off * 100 / gross).quantize(PERCENT_STEP) if gross else ZERO
         if discount < 0 or discount > 100:
             raise PosError(f"{product.sku}: discount must be between 0 and 100%.", "lines")
-        if discount > max_discount:
-            raise PosError(
-                f"{product.sku}: discounts above {max_discount}% need a manager.", "lines"
-            )
         line_sources.append(_line_sources(company, register, product, quantity, line))
         invoice_lines.append(
             InvoiceLine(
@@ -674,22 +661,12 @@ def make_sale(
                 continue
             for warehouse, quantity in sources:
                 by_warehouse.setdefault(warehouse.pk, (warehouse, []))[1].append((ln, quantity))
-        # Goods that no store has enough of (all stores together) may still be sold: the
-        # shortfall comes off the chosen store, which then shows a minus quantity.
-        stock_ids = [
+        # The cashier chooses the store, whatever it holds: a store that has too little shows a
+        # minus quantity until its stock is added or moved in.
+        negative_ok = {
             ln.product_id
             for ln in invoice.lines.all()
             if ln.product.product_type == Product.ProductType.STOCK
-        ]
-        everywhere = stock_by_store_many(register, stock_ids) if stock_ids else {}
-        wanted: dict[int, Decimal] = {}
-        for ln in invoice.lines.all():
-            if ln.product_id in everywhere:
-                wanted[ln.product_id] = wanted.get(ln.product_id, ZERO) + ln.quantity
-        negative_ok = {
-            pid
-            for pid, quantity in wanted.items()
-            if quantity > sum((Decimal(row["free"]) for row in everywhere[pid]), ZERO)
         }
         delivery = None
         stock_sources = []

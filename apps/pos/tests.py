@@ -265,28 +265,6 @@ def test_checkout_rejections(admin_api, kuwait, register, shift, downlight, uae,
     )
     assert card_over.status_code == 400 and "card" in card_over.json()["fields"]["payments"]
 
-    # Another store has 10: the till's store may not go below zero while the goods exist.
-    move(
-        kuwait,
-        warehouses["kw_main"],
-        downlight,
-        StockStatus.AVAILABLE,
-        Decimal(10),
-        on_date=date(2026, 3, 1),
-        move_type=StockMove.MoveType.ADJUSTMENT,
-        affects_cost=True,
-        unit_cost=Decimal("2"),
-    )
-    too_many = admin_api.post(
-        url,
-        cart(
-            shift["id"],
-            [{"product": downlight.id, "quantity": "25"}],
-            [{"method": "cash", "amount": "200"}],
-        ),
-        format="json",
-    )
-    assert too_many.status_code == 400 and "free" in too_many.json()["fields"]["lines"]
     assert Sale.objects.count() == 0 and qty(register.warehouse, downlight) == Decimal(20)
 
     unpriced = Product.objects.create(
@@ -316,7 +294,7 @@ def test_checkout_rejections(admin_api, kuwait, register, shift, downlight, uae,
     assert wrong.status_code == 400 and "customer" in wrong.json()["fields"]
 
 
-def test_discount_ceiling_applies_at_the_till(
+def test_till_gives_any_discount_without_a_manager(
     api, make_role, make_user, kuwait, showroom1, register, downlight
 ):
     SalesSettings.objects.update_or_create(
@@ -329,7 +307,7 @@ def test_discount_ceiling_applies_at_the_till(
     shift = api.post(
         f"{SHIFTS}open/", {"register": register.id, "opening_cash": "0"}, format="json"
     ).json()
-    too_much = api.post(
+    big = api.post(
         f"{SALES}checkout/",
         cart(
             shift["id"],
@@ -338,7 +316,7 @@ def test_discount_ceiling_applies_at_the_till(
         ),
         format="json",
     )
-    assert too_much.status_code == 400 and "manager" in too_much.json()["fields"]["lines"]
+    assert big.status_code == 201 and big.json()["total"] == "3.375"
     fine = api.post(
         f"{SALES}checkout/",
         cart(
@@ -817,7 +795,7 @@ def test_goods_no_store_has_go_below_zero_in_the_chosen_store(
     assert qty(warehouses["kw_sr1"], downlight) == Decimal(-3)
 
 
-def test_a_store_cannot_go_below_zero_while_another_store_has_the_goods(
+def test_the_chosen_store_goes_below_zero_even_when_another_store_has_the_goods(
     admin_api, kuwait, register, shift, downlight, warehouses
 ):
     move(
@@ -837,8 +815,9 @@ def test_a_store_cannot_go_below_zero_while_another_store_has_the_goods(
         cart(shift["id"], [line], [{"method": "cash", "amount": "103.500"}]),
         format="json",
     )
-    assert response.status_code == 400
-    assert qty(warehouses["kw_sr1"], downlight) == Decimal(20)
+    assert response.status_code == 201
+    assert qty(warehouses["kw_sr1"], downlight) == Decimal(-3)
+    assert qty(warehouses["kw_main"], downlight) == Decimal(10)
 
 
 def test_till_takes_the_price_the_salesperson_types(

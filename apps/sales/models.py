@@ -419,7 +419,7 @@ class CreditNote(SalesDocumentMixin, CompanyScopedModel):
         ordering = ["-date", "-id"]
 
     def __str__(self):
-        return self.number or f"Draft credit note #{self.pk}"
+        return self.number or f"Draft return #{self.pk}"
 
 
 class CreditNoteLine(SalesLineMixin):

@@ -216,7 +216,7 @@ class SaleViewSet(
     action_permissions = {"checkout": "pos.sale.create", "void": "pos.sale.void"}
     branch_lookup = "branch"
     filterset_class = SaleFilter
-    search_fields = ["number", "customer__name", "customer__mobile"]
+    search_fields = ["number", "customer__name", "customer__mobile", "customer__phone"]
     ordering_fields = ["date", "number", "total", "created_at"]
 
     def _fresh(self, pk):

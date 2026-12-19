@@ -154,7 +154,7 @@ def test_vat_applies_per_line(admin_api, kuwait, books, showroom1, customer, dow
     assert (body["subtotal"], body["tax_total"], body["total"]) == ("200.000", "10.000", "210.000")
 
 
-def test_discount_ceiling_needs_approval(
+def test_any_discount_is_allowed_without_approval(
     api, make_role, make_user, kuwait, books, showroom1, customer, downlight
 ):
     SalesSettings.objects.update_or_create(
@@ -162,15 +162,9 @@ def test_discount_ceiling_needs_approval(
     )
     seller = make_role("seller", "sales.quotation.view", "sales.quotation.create")
     api.force_authenticate(make_user((seller, kuwait, showroom1)))
-    too_much = api.post(
-        QT,
-        invoice_payload(kuwait, showroom1, customer, [line(downlight, "1", "100", "20")]),
-        format="json",
-    )
-    assert too_much.status_code == 400 and "approval" in too_much.json()["fields"]["lines"]
     fine = api.post(
         QT,
-        invoice_payload(kuwait, showroom1, customer, [line(downlight, "1", "100", "15")]),
+        invoice_payload(kuwait, showroom1, customer, [line(downlight, "1", "100", "60")]),
         format="json",
     )
     assert fine.status_code == 201
