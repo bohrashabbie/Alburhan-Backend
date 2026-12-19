@@ -404,6 +404,7 @@ class InvoiceViewSet(BranchDocumentViewSet):
         "arabic_names": "sales.invoice.view",
         "remove": "sales.invoice.delete",
         "old": "sales.invoice.view",
+        "adopt": "sales.invoice.view",
     }
     filterset_class = InvoiceFilter
     search_fields = [
@@ -448,7 +449,11 @@ class InvoiceViewSet(BranchDocumentViewSet):
             .exclude(status=Invoice.Status.CANCELLED)
             .values("pk", "reference", "status", "total", "amount_paid", "amount_credited")
         }
-        ours = self.filter_queryset(self.get_queryset()).exclude(lines__product__sku=OPENING_SKU)
+        ours = (
+            self.filter_queryset(self.get_queryset())
+            .exclude(lines__product__sku=OPENING_SKU)
+            .exclude(status=Invoice.Status.HISTORY)
+        )
         new = Invoice.objects.filter(pk__in=ours.order_by().values("pk"))
 
         old = LegacyDocument.objects.filter(company=company, kind=LegacyDocument.Kind.SALE)
@@ -641,6 +646,33 @@ class InvoiceViewSet(BranchDocumentViewSet):
         except SalesError as exc:
             _raise(exc)
         return Response(status=204)
+
+    @action(detail=False, methods=["post"], url_path=r"old/(?P<doc>\d+)/adopt")
+    def adopt(self, request, doc=None):
+        """An invoice of the previous system, brought here so its goods can be returned: gives
+        the invoice to make the return against. Stock and accounts are not touched by this."""
+        from apps.access.services import companies_with
+        from apps.organization.models import Company
+        from apps.reports.models import LegacyDocument
+
+        from .services import adopt_old_invoice
+
+        company = Company.objects.filter(pk=request.query_params.get("company") or 0).first()
+        if company is None:
+            raise ValidationError({"company": "Choose the company."})
+        user = request.user
+        if not user.is_superuser and company.pk not in companies_with(
+            user, "sales.credit_note.create"
+        ):
+            raise PermissionDenied("You can't make returns.")
+        document = LegacyDocument.objects.filter(company=company, kind="sale", pk=doc).first()
+        if document is None:
+            raise NotFound()
+        try:
+            invoice = adopt_old_invoice(document, user)
+        except SalesError as exc:
+            _raise(exc)
+        return Response(self.get_serializer(self.get_queryset().get(pk=invoice.pk)).data)
 
     @action(detail=False, methods=["patch", "delete"], url_path=r"old/(?P<doc>\d+)")
     def old(self, request, doc=None):

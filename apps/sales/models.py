@@ -189,6 +189,9 @@ class Invoice(SalesDocumentMixin, CompanyScopedModel):
         PARTIALLY_PAID = "partially_paid", _("Partly paid")
         PAID = "paid", _("Paid")
         CANCELLED = "cancelled", _("Cancelled")
+        # An invoice of the previous system brought here only so its goods can be returned.
+        # It books nothing and is in no sales figure: those live in the old system's records.
+        HISTORY = "history", _("Previous system")
 
     due_date = models.DateField(null=True, blank=True)
     warehouse = models.ForeignKey(

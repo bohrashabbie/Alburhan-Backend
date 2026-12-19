@@ -194,7 +194,11 @@ def convert_quotation(quotation: Quotation, user=None) -> Invoice:
 
 
 def _refresh_invoice_status(invoice: Invoice) -> None:
-    if invoice.status in (Invoice.Status.DRAFT, Invoice.Status.CANCELLED):
+    if invoice.status in (
+        Invoice.Status.DRAFT,
+        Invoice.Status.CANCELLED,
+        Invoice.Status.HISTORY,
+    ):
         return
     due = invoice.amount_due
     if due <= 0:
@@ -589,6 +593,114 @@ def take_back_loose_delivery(note, user=None, why: str = "") -> None:
             raise SalesError(exc.message) from exc
         note.journal_entry = None
         note.save(update_fields=["journal_entry"])
+
+
+@transaction.atomic
+def adopt_old_invoice(document, user=None) -> Invoice:
+    """Bring an invoice of the previous system here so that its goods can be returned in the
+    usual way. It is made once, as history: same number, date, customer, products and prices,
+    counted as paid and delivered, with no stock or accounts booked. `document` is the
+    LegacyDocument of the sale."""
+    from apps.organization.models import Branch, Warehouse
+    from apps.partners.models import Customer
+
+    company = document.company
+    existing = Invoice.objects.filter(
+        company=company, status=Invoice.Status.HISTORY, reference=document.number
+    ).first()
+    if existing is not None:
+        return existing
+    owed = (
+        Invoice.objects.filter(
+            company=company, reference=document.number, lines__product__sku="OPENING-BALANCE"
+        )
+        .exclude(status=Invoice.Status.CANCELLED)
+        .first()
+    )
+    if owed is not None and owed.amount_due > 0:
+        raise SalesError(
+            f"{document.number} is not fully paid yet. Take the payment or ask the administrator"
+            " before returning its goods."
+        )
+    details = document.details or {}
+    rows = [row for row in details.get("lines") or [] if len(row) >= 5]
+    if not rows:
+        raise SalesError(f"The products of {document.number} were not brought over.")
+    warehouse = Warehouse.objects.filter(company=company, name__iexact=document.warehouse).first()
+    branch = (warehouse.branch if warehouse else None) or Branch.objects.filter(
+        company=company, is_active=True
+    ).first()
+    if branch is None:
+        raise SalesError("This company has no branch.")
+    phone = (document.phone or "").strip()
+    party = (document.party or "").strip() or phone or "Walk-in customer"
+    customers = Customer.objects.filter(company=company)
+    customer = (customers.filter(mobile=phone).first() if phone else None) or customers.filter(
+        name__iexact=party
+    ).first()
+    if customer is None:
+        customer = Customer.objects.create(
+            company=company,
+            code=next_document_number(company, "CUS", yearly=False),
+            name=party,
+            mobile=phone,
+            created_by=user,
+            updated_by=user,
+        )
+    decimals = currency_decimals(company.currency_id)
+    goods = sum((Decimal(str(row[4] or 0)) for row in rows), ZERO)
+    shipping = Decimal(str(details.get("shipping") or 0))
+    # A discount on the whole old invoice is spread over its lines, so each returns at what
+    # the customer really paid for it. Shipping is not goods and is left out.
+    paid_for_goods = (document.total or goods) - shipping
+    factor = paid_for_goods / goods if goods > 0 and 0 < paid_for_goods < goods else Decimal(1)
+    invoice = Invoice.objects.create(
+        company=company,
+        number=document.number,
+        reference=document.number,
+        date=document.date or timezone.localdate(),
+        due_date=document.date,
+        branch=branch,
+        warehouse=warehouse,
+        customer=customer,
+        currency_id=company.currency_id,
+        status=Invoice.Status.HISTORY,
+        notes="Brought from the previous system to return its goods.",
+        created_by=user,
+        updated_by=user,
+    )
+    lines = []
+    for index, row in enumerate(rows):
+        code, _, name = str(row[0] or "").partition(" · ")
+        product = Product.objects.filter(sku__iexact=code.strip()).first()
+        if product is None:
+            raise SalesError(
+                f"{code.strip()} of {document.number} is not in the product list. Add it first."
+            )
+        quantity = Decimal(str(row[1] or 0))
+        if quantity <= 0:
+            continue
+        line = InvoiceLine(
+            invoice=invoice,
+            product=product,
+            description=name.strip()[:255],
+            quantity=quantity,
+            unit_price=round_money(Decimal(str(row[4] or 0)) * factor / quantity, decimals),
+            delivered_quantity=quantity,
+            sequence=index,
+        )
+        line.compute(decimals)
+        # The line is worth what was paid for it, whatever the rounding of its unit price.
+        line.net_amount = round_money(Decimal(str(row[4] or 0)) * factor, decimals)
+        line.total_amount = line.net_amount
+        lines.append(line)
+    if not lines:
+        raise SalesError(f"{document.number} has no products to return.")
+    InvoiceLine.objects.bulk_create(lines)
+    invoice.recompute_totals(lines)
+    invoice.amount_paid = invoice.total
+    invoice.save()
+    return invoice
 
 
 @transaction.atomic

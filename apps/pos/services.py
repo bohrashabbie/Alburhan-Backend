@@ -93,7 +93,7 @@ def register_catalog(
     brand_id: int | None = None,
     featured: bool = False,
 ) -> dict:
-    """Products the register can sell (those with a price), with the price and free stock in
+    """Products the register can sell (every active product), with the price and free stock in
     the register's warehouse. Barcode matches exactly; SKU / name match partly."""
     today = timezone.localdate()
     price_list = price_list_for(register, today)
@@ -108,42 +108,48 @@ def register_catalog(
             "products": [],
         }
 
-    priced = PriceListItem.objects.filter(price_list=price_list, product__is_active=True)
-    category_ids = set(priced.values_list("product__category_id", flat=True).distinct())
+    # Every active product can be sold, as the product list shows them: one that has no price
+    # on the list yet shows at zero and the salesperson types the price.
+    wanted = Product.objects.filter(is_active=True).exclude(
+        sku__in=(SHIPPING_SKU, "OPENING-BALANCE")
+    )
+    category_ids = set(wanted.values_list("category_id", flat=True).distinct())
     categories = [
         {"id": c.pk, "name": c.name, "name_ar": c.name_ar, "image": image_url(c, "image")}
         for c in ProductCategory.objects.filter(pk__in=category_ids).order_by("name")
     ]
-    brand_ids = set(priced.values_list("product__brand_id", flat=True).distinct()) - {None}
+    brand_ids = set(wanted.values_list("brand_id", flat=True).distinct()) - {None}
     brands = [
         {"id": b.pk, "name": b.name, "name_ar": b.name_ar}
         for b in Brand.objects.filter(pk__in=brand_ids).order_by("name")
     ]
 
-    items = priced.select_related("product", "product__uom", "product__category")
     search = search.strip()
     if search:
-        items = items.filter(
-            Q(product__barcode=search)
-            | Q(product__sku__icontains=search)
-            | Q(product__model_code__icontains=search)
-            | Q(product__name__icontains=search)
-            | Q(product__name_ar__icontains=search)
+        wanted = wanted.filter(
+            Q(barcode=search)
+            | Q(sku__icontains=search)
+            | Q(model_code__icontains=search)
+            | Q(name__icontains=search)
+            | Q(name_ar__icontains=search)
         )
     if category_id:
-        items = items.filter(product__category_id=category_id)
+        wanted = wanted.filter(category_id=category_id)
     if brand_id:
-        items = items.filter(product__brand_id=brand_id)
+        wanted = wanted.filter(brand_id=brand_id)
     if featured:
-        items = items.filter(product__is_featured=True)
+        wanted = wanted.filter(is_featured=True)
+    found = list(wanted.select_related("uom", "category").order_by("name", "id")[:limit])
 
     # The base price is the row with the lowest minimum quantity.
-    chosen: dict[int, PriceListItem] = {}
-    for item in items.order_by("product__name", "product_id", "min_quantity"):
-        if item.product_id not in chosen:
-            chosen[item.product_id] = item
-            if len(chosen) >= limit:
-                break
+    prices: dict[int, Decimal] = {}
+    for product_id, unit_price in (
+        PriceListItem.objects.filter(price_list=price_list, product__in=found)
+        .order_by("product_id", "-min_quantity")
+        .values_list("product_id", "unit_price")
+    ):
+        prices[product_id] = unit_price
+    chosen = {product.pk: product for product in found}
 
     product_ids = list(chosen)
     on_hand = dict(
@@ -165,8 +171,7 @@ def register_catalog(
     )
 
     products = []
-    for item in chosen.values():
-        product = item.product
+    for product in chosen.values():
         is_stock = product.product_type == Product.ProductType.STOCK
         free = on_hand.get(product.pk, ZERO) - reserved.get(product.pk, ZERO)
         products.append(
@@ -182,7 +187,7 @@ def register_catalog(
                 "category": product.category_id,
                 "brand": product.brand_id,
                 "image": image_url(product, "image"),
-                "price": _money(item.unit_price, decimals),
+                "price": _money(prices.get(product.pk, ZERO), decimals),
                 "stock": _qty(max(free, ZERO)) if is_stock else None,
             }
         )

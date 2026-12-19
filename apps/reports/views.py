@@ -408,6 +408,8 @@ class LegacyDocumentsView(ReportView):
                 Q(number__icontains=term)
                 | Q(party__icontains=term)
                 | Q(phone__icontains=term.replace(" ", ""))
+                # A return or delivery note is also found by the invoice it was made for.
+                | Q(details__invoice__icontains=term)
             )
         date_from, date_to = (
             parse_date(params.get("date_from") or ""),

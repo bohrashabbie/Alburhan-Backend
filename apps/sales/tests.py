@@ -1328,3 +1328,71 @@ def test_delivery_note_return(admin_api, kuwait, stocked, showroom1, customer, d
     assert changed.status_code == 400
     assert admin_api.delete(f"{url}{note['id']}/").status_code == 204
     assert qty(stocked, downlight) == 50
+
+
+def test_old_invoice_goods_can_be_returned(admin_api, kuwait, stocked, showroom1, downlight):
+    """An invoice of the previous system is brought here once, as history, and its goods come
+    back through the usual return. It adds nothing to sales and books no stock by itself."""
+    from apps.inventory.models import StockMove
+    from apps.reports.models import LegacyDocument
+    from apps.sales.models import Invoice
+
+    doc = LegacyDocument.objects.create(
+        company=kuwait,
+        kind="sale",
+        number="inv-27728",
+        date=date(2026, 12, 12),
+        party="Hamad",
+        phone="55501234",
+        warehouse=stocked.name,
+        total="9.800",
+        paid="9.800",
+        due=0,
+        details={"lines": [[f"{downlight.sku} · Down light", 12, "pc", 0, 10]]},
+    )
+    moves_before = StockMove.objects.count()
+    made = admin_api.post(f"{INV}old/{doc.pk}/adopt/?company={kuwait.id}")
+    assert made.status_code == 200, made.json()
+    invoice = made.json()
+    assert invoice["number"] == "inv-27728"
+    assert invoice["status"] == "history"
+    assert Decimal(invoice["total"]) == Decimal("9.800")  # the 0.200 discount is in the lines
+    assert Decimal(invoice["amount_due"]) == 0
+    assert StockMove.objects.count() == moves_before
+    again = admin_api.post(f"{INV}old/{doc.pk}/adopt/?company={kuwait.id}").json()
+    assert again["id"] == invoice["id"]
+    assert Invoice.objects.filter(number="inv-27728").count() == 1
+    # Not a second copy in the invoice list: the old row is already there.
+    listed = admin_api.get(f"{INV}all/?company={kuwait.id}&search=27728").json()
+    assert [row["source"] for row in listed["results"]] == ["old"]
+
+    inv_line = invoice["lines"][0]
+    note = admin_api.post(
+        CN,
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "branch": invoice["branch"],
+            "customer": invoice["customer"],
+            "currency": "KWD",
+            "invoice": invoice["id"],
+            "warehouse": stocked.id,
+            "lines": [
+                {
+                    "invoice_line": inv_line["id"],
+                    "product": downlight.id,
+                    "quantity": "2",
+                    "unit_price": inv_line["unit_price"],
+                    "discount_percent": "0",
+                    "tax_rate": "0",
+                    "restock": True,
+                }
+            ],
+        },
+        format="json",
+    )
+    assert note.status_code == 201, note.json()
+    posted = admin_api.post(f"{CN}{note.json()['id']}/post/")
+    assert posted.status_code == 200, posted.json()
+    assert StockMove.objects.count() == moves_before + 1
+    assert Invoice.objects.get(pk=invoice["id"]).status == "history"
