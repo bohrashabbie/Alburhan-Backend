@@ -376,7 +376,7 @@ class InvoiceFilter(DateRangeFilter):
 
 class InvoiceViewSet(BranchDocumentViewSet):
     queryset = Invoice.objects.select_related(
-        "customer", "branch", "salesperson", "journal_entry", "warehouse", "project"
+        "customer", "branch", "salesperson", "journal_entry", "warehouse", "project", "pos_sale"
     ).prefetch_related(
         Prefetch(
             "lines",

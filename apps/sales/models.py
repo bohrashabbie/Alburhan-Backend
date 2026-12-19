@@ -208,6 +208,21 @@ class Invoice(SalesDocumentMixin, CompanyScopedModel):
         help_text=_("The installation job this invoice bills."),
     )
     status = models.CharField(max_length=15, choices=Status.choices, default=Status.DRAFT)
+    # A discount on the whole invoice, as typed (an amount or a percent). It is spread over the
+    # lines, so each line's own figures, returns and reports already carry it.
+    order_discount_type = models.CharField(
+        max_length=7,
+        choices=[("flat", _("Flat")), ("percent", _("Percentage"))],
+        default="flat",
+        db_default="flat",
+    )
+    order_discount_value = models.DecimalField(
+        max_digits=18, decimal_places=6, default=ZERO, db_default=ZERO
+    )
+    order_discount = MoneyField(
+        db_default=ZERO, help_text=_("What the invoice discount comes to in money.")
+    )
+    staff_note = models.TextField(blank=True, db_default="", help_text=_("For the staff."))
     amount_paid = MoneyField()
     amount_credited = MoneyField(help_text=_("Total of posted credit notes."))
     journal_entry = models.ForeignKey(
@@ -238,6 +253,11 @@ class Invoice(SalesDocumentMixin, CompanyScopedModel):
 
 class InvoiceLine(SalesLineMixin):
     invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name="lines")
+    # The line's own discount when the invoice also has a discount on the whole of it
+    # (`discount_percent` then holds both together).
+    own_discount_percent = models.DecimalField(
+        max_digits=9, decimal_places=6, null=True, blank=True, editable=False
+    )
     delivered_quantity = QuantityField()
     returned_quantity = QuantityField()
 

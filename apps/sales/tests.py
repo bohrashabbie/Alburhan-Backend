@@ -1039,3 +1039,73 @@ def test_dummy_invoice_list_holds_new_and_old_dummy_bills(
     assert (old["source"], old["number"], old["paid"]) == ("old", "inv-5", "9.000")
     found = admin_api.get(f"{QT}dummy/?company={kuwait.id}&search=98883330").json()
     assert [row["number"] for row in found["results"] if row["source"] == "old"] == ["inv-5"]
+
+
+def test_invoice_discount_shipping_and_staff_note_are_kept_and_edited(
+    admin_api, kuwait, stocked, showroom1, customer, downlight, install_service
+):
+    """The Edit screen's Discount Type / Value, Shipping Cost and Staff Note, as on the previous
+    system: the discount is spread over the lines, shipping is its own line."""
+    payload = invoice_payload(
+        kuwait,
+        showroom1,
+        customer,
+        [line(downlight, "3", "3.333", discount="10"), line(install_service, "1", "7")],
+        order_discount_type="flat",
+        order_discount_value="1",
+        shipping="2",
+        staff_note="Call before delivery",
+    )
+    made = admin_api.post(INV, payload, format="json")
+    assert made.status_code == 201, made.json()
+    body = made.json()
+    # 3 × 3.333 less 10% = 8.999, + 7.000 = 15.999, less 1.000, plus 2.000 shipping.
+    assert body["order_discount"] == "1.000" and body["shipping"] == "2.000"
+    assert body["total"] == "16.999" and body["staff_note"] == "Call before delivery"
+    goods = [ln for ln in body["lines"] if ln["sku"] != "SHIPPING"]
+    assert [Decimal(ln["line_discount_percent"]) for ln in goods] == [Decimal(10), Decimal(0)]
+    assert sum(Decimal(ln["net_amount"]) for ln in goods) == Decimal("14.999")
+    assert admin_api.post(f"{INV}{body['id']}/post/").status_code == 200
+
+    # Edited afterwards: 10 percent on the whole invoice, no shipping.
+    lines = [line(downlight, "3", "3.333", discount="10"), line(install_service, "1", "7")]
+    changed = admin_api.patch(
+        f"{INV}{body['id']}/amend/",
+        {
+            "lines": lines,
+            "order_discount_type": "percent",
+            "order_discount_value": "10",
+            "shipping": "0",
+            "staff_note": "",
+        },
+        format="json",
+    )
+    assert changed.status_code == 200, changed.json()
+    body = changed.json()
+    assert body["order_discount"] == "1.600" and body["shipping"] == "0"
+    assert body["total"] == "14.399" and len(body["lines"]) == 2
+    assert Decimal(body["lines"][0]["line_discount_percent"]) == Decimal(10)
+
+    # A discount bigger than the invoice is refused.
+    refused = admin_api.patch(
+        f"{INV}{body['id']}/amend/",
+        {"lines": lines, "order_discount_type": "flat", "order_discount_value": "500"},
+        format="json",
+    )
+    assert refused.status_code == 400
+    assert Invoice.objects.get(pk=body["id"]).total == Decimal("14.399")
+
+    # A dummy bill made from the Edit screen carries the same discount and shipping.
+    dummy = admin_api.post(
+        QT,
+        {
+            **invoice_payload(kuwait, showroom1, customer, lines),
+            "is_proforma": True,
+            "order_discount_type": "flat",
+            "order_discount_value": "1",
+            "shipping": "2",
+        },
+        format="json",
+    )
+    assert dummy.status_code == 201, dummy.json()
+    assert dummy.json()["total"] == "16.999" and len(dummy.json()["lines"]) == 3

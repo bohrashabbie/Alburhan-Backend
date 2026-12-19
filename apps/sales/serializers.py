@@ -6,9 +6,10 @@ from rest_framework import serializers
 
 from apps.catalog.models import Product
 from apps.catalog.services import spec_text
-from apps.core.fields import PercentSerializerField
+from apps.core.fields import PercentSerializerField, round_money
 from apps.core.images import image_url
 from apps.organization.models import Warehouse
+from apps.organization.services import currency_decimals
 
 from .models import (
     CreditNote,
@@ -105,10 +106,17 @@ class InvoiceLineSerializer(LineSerializerBase):
     # Which store each part of the line was (or is to be) taken from: one entry per delivery
     # note. A till sale split over several stores has one delivery note per store.
     taken_from = serializers.SerializerMethodField()
+    # What was typed on the line itself; `discount_percent` also carries the invoice discount.
+    line_discount_percent = serializers.SerializerMethodField()
+
+    def get_line_discount_percent(self, line) -> str:
+        own = line.own_discount_percent
+        return str(line.discount_percent if own is None else own)
 
     class Meta:
         model = InvoiceLine
         fields = LineSerializerBase.LINE_FIELDS + [
+            "line_discount_percent",
             "delivered_quantity",
             "returned_quantity",
             "taken_from",
@@ -259,6 +267,79 @@ class SalesDocumentSerializer(serializers.ModelSerializer):
         self.line_model.objects.bulk_create(objects)
         document.save(update_fields=["subtotal", "tax_total", "total", "updated_at"])
 
+    def _save_with_terms(self, document, lines, kind, value, shipping):
+        """Lines come in with their own discount. The invoice discount is spread over them (so
+        every line, return and report carries its share) and the delivery charge is one more
+        line. What was typed is remembered so the invoice can be edited again."""
+        from apps.pos.services import SHIPPING_SKU, shipping_product
+
+        model, parent = self.line_model, self.line_parent
+        remembers = model is InvoiceLine
+        goods = [ln for ln in lines if ln["product"].sku != SHIPPING_SKU]
+        charges = [ln for ln in lines if ln["product"].sku == SHIPPING_SKU]
+        decimals = currency_decimals(document.currency_id)
+        hundred = Decimal(100)
+        gross = [ln.get("quantity", Decimal(1)) * (ln.get("unit_price") or ZERO) for ln in goods]
+        own = [ln.get("discount_percent") or ZERO for ln in goods]
+        base = [
+            round_money(g * (hundred - o) / hundred, decimals)
+            for g, o in zip(gross, own, strict=True)
+        ]
+        whole = sum(base, ZERO)
+        value = value or ZERO
+        if kind == "percent":
+            off = round_money(whole * value / hundred, decimals)
+        else:
+            off = round_money(value, decimals)
+        if off > whole:
+            raise serializers.ValidationError(
+                {"order_discount_value": f"The discount can't be more than {whole}."}
+            )
+        shares = [round_money(off * b / whole, decimals) if whole else ZERO for b in base]
+        if off and base:
+            # Rounding leaves a few fils over: they go on the biggest line.
+            biggest = max(range(len(base)), key=lambda i: base[i])
+            shares[biggest] += off - sum(shares, ZERO)
+        document.lines.all().delete()
+        objects = []
+        for index, line in enumerate(goods):
+            row = model(**{parent: document}, sequence=index, **line)
+            if off:
+                if remembers:
+                    row.own_discount_percent = own[index]
+                if gross[index]:
+                    left = base[index] - shares[index]
+                    row.discount_percent = (hundred - left * hundred / gross[index]).quantize(
+                        Decimal("0.000001")
+                    )
+            objects.append(row)
+        if shipping is None:
+            objects += [
+                model(**{parent: document}, sequence=len(objects) + i, **ln)
+                for i, ln in enumerate(charges)
+            ]
+        elif shipping > 0:
+            user = getattr(self.context.get("request"), "user", None)
+            objects.append(
+                model(
+                    **{parent: document},
+                    product=shipping_product(user),
+                    description="Shipping",
+                    quantity=Decimal(1),
+                    unit_price=shipping,
+                    discount_percent=ZERO,
+                    tax_rate=max((ln.get("tax_rate") or ZERO for ln in goods), default=ZERO),
+                    sequence=len(objects),
+                )
+            )
+        recompute(document, objects)
+        model.objects.bulk_create(objects)
+        document.save(update_fields=["subtotal", "tax_total", "total", "updated_at"])
+        return off
+
+    def get_delivery_status(self, invoice) -> str:
+        return delivery_status(invoice)
+
     @transaction.atomic
     def create(self, validated_data):
         lines = validated_data.pop("lines", [])
@@ -322,6 +403,37 @@ class QuotationSerializer(SalesDocumentSerializer):
         contacts = [c for c in doc.customer.contacts.all() if c.is_primary]
         return contacts[0].name if contacts else ""
 
+    # A dummy bill made from an invoice's Edit screen carries its discount and delivery charge:
+    # they are worked into the lines and not kept apart.
+    order_discount_type = serializers.ChoiceField(
+        choices=["flat", "percent"], required=False, write_only=True
+    )
+    order_discount_value = serializers.DecimalField(
+        max_digits=18, decimal_places=6, required=False, min_value=ZERO, write_only=True
+    )
+    shipping = serializers.DecimalField(
+        max_digits=18, decimal_places=3, required=False, min_value=ZERO, write_only=True
+    )
+
+    def _terms(self, validated_data):
+        self._kind = validated_data.pop("order_discount_type", "flat")
+        self._value = validated_data.pop("order_discount_value", ZERO)
+        self._shipping = validated_data.pop("shipping", None)
+
+    def create(self, validated_data):
+        self._terms(validated_data)
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        self._terms(validated_data)
+        return super().update(instance, validated_data)
+
+    def _save_lines(self, document, lines):
+        if self._value or self._shipping is not None:
+            self._save_with_terms(document, lines, self._kind, self._value, self._shipping)
+        else:
+            super()._save_lines(document, lines)
+
     invoice_number = serializers.CharField(source="invoice.number", read_only=True, default=None)
     frozen_warehouse_name = serializers.CharField(
         source="frozen_warehouse.name", read_only=True, default=None
@@ -330,6 +442,9 @@ class QuotationSerializer(SalesDocumentSerializer):
     class Meta:
         model = Quotation
         fields = HEADER_FIELDS + [
+            "order_discount_type",
+            "order_discount_value",
+            "shipping",
             "valid_until",
             "is_proforma",
             "frozen_warehouse",
@@ -359,10 +474,19 @@ class InvoiceSerializer(SalesDocumentSerializer):
     journal_number = serializers.CharField(
         source="journal_entry.number", read_only=True, default=None
     )
+    # The delivery charge. It is kept as a line of the "Shipping" product, as the till does.
+    shipping = serializers.DecimalField(
+        max_digits=18, decimal_places=3, required=False, min_value=ZERO, write_only=True
+    )
 
     class Meta:
         model = Invoice
         fields = HEADER_FIELDS + [
+            "order_discount_type",
+            "order_discount_value",
+            "order_discount",
+            "shipping",
+            "staff_note",
             "due_date",
             "warehouse",
             "work_order",
@@ -379,6 +503,7 @@ class InvoiceSerializer(SalesDocumentSerializer):
             *AUDIT_FIELDS,
         ]
         read_only_fields = HEADER_READ_ONLY + [
+            "order_discount",
             "amount_paid",
             "amount_credited",
             "journal_entry",
@@ -390,8 +515,67 @@ class InvoiceSerializer(SalesDocumentSerializer):
     def get_amount_due(self, invoice) -> str:
         return str(invoice.amount_due)
 
-    def get_delivery_status(self, invoice) -> str:
-        return delivery_status(invoice)
+    def to_representation(self, invoice):
+        data = super().to_representation(invoice)
+        from apps.pos.services import SHIPPING_SKU
+
+        charge = sum(
+            (ln.net_amount for ln in invoice.lines.all() if ln.product.sku == SHIPPING_SKU), ZERO
+        )
+        data["shipping"] = str(charge)
+        if not data.get("staff_note"):
+            sale = getattr(invoice, "pos_sale", None)
+            data["staff_note"] = sale.staff_note if sale else ""
+        return data
+
+    def validate(self, attrs):
+        attrs = super().validate(attrs)
+        value = attrs.get("order_discount_value")
+        kind = attrs.get(
+            "order_discount_type", getattr(self.instance, "order_discount_type", "flat")
+        )
+        if value is not None and (value < 0 or (kind == "percent" and value > 100)):
+            raise serializers.ValidationError(
+                {"order_discount_value": "The discount can't be below zero or above the total."}
+            )
+        return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        self._shipping = validated_data.pop("shipping", None)
+        return super().create(validated_data)
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        self._shipping = validated_data.pop("shipping", None)
+        terms = {"order_discount_type", "order_discount_value"} & set(validated_data)
+        if "lines" not in validated_data and (terms or self._shipping is not None):
+            # Only the discount or the delivery charge changed: the lines are worked out again.
+            validated_data["lines"] = [
+                {
+                    "product": ln.product,
+                    "description": ln.description,
+                    "quantity": ln.quantity,
+                    "unit_price": ln.unit_price,
+                    "discount_percent": ln.discount_percent
+                    if ln.own_discount_percent is None
+                    else ln.own_discount_percent,
+                    "tax_rate": ln.tax_rate,
+                    "boq_line": ln.boq_line,
+                }
+                for ln in instance.lines.select_related("product")
+            ]
+        return super().update(instance, validated_data)
+
+    def _save_lines(self, document, lines):
+        document.order_discount = self._save_with_terms(
+            document,
+            lines,
+            document.order_discount_type,
+            document.order_discount_value,
+            getattr(self, "_shipping", None),
+        )
+        document.save(update_fields=["order_discount"])
 
 
 class CreditNoteSerializer(SalesDocumentSerializer):

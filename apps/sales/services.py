@@ -643,6 +643,18 @@ def close_after_change(invoice: Invoice, state: dict, user=None) -> Invoice:
                 delivery__invoice=invoice, delivery__status=DeliveryNote.Status.POSTED
             ).select_related("invoice_line__product", "delivery__warehouse")
         ]
+        from apps.pos.services import SHIPPING_SKU
+
+        sale.shipping = sum(
+            (
+                ln.net_amount
+                for ln in invoice.lines.select_related("product")
+                if ln.product.sku == SHIPPING_SKU
+            ),
+            ZERO,
+        )
+        if invoice.staff_note:
+            sale.staff_note = invoice.staff_note
         sale.updated_by = user
         sale.save()
     return invoice
