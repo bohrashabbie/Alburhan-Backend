@@ -236,8 +236,28 @@ class TransferViewSet(CompanyScopedModelViewSet):
             raise PermissionDenied(
                 f"{source.name} sends this itself: the transfer is saved as a request for it."
             )
+        # Fewer than requested goes out only with the store's reason.
+        remark = str(request.data.get("remark") or "").strip()
+        short = [
+            line
+            for line in transfer.lines.select_related("product")
+            if line.requested_quantity is not None and line.quantity < line.requested_quantity
+        ]
+        if short and not remark:
+            first = short[0]
+            raise ValidationError(
+                {
+                    "remark": f"Fewer than requested are sent ({first.product.sku}: "
+                    f"{first.quantity.normalize():f} of {first.requested_quantity.normalize():f}). "
+                    "Write the reason in the remark."
+                }
+            )
         try:
-            dispatch_transfer(transfer, request.user)
+            with transaction.atomic():
+                if remark:
+                    transfer.dispatch_note = remark
+                    transfer.save(update_fields=["dispatch_note"])
+                dispatch_transfer(transfer, request.user)
         except StockError as exc:
             _raise(exc)
         return Response(self.get_serializer(self.get_queryset().get(pk=pk)).data)

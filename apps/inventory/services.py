@@ -315,9 +315,12 @@ def dispatch_transfer(transfer: StockTransfer, user=None) -> StockTransfer:
     )
     if transfer.status != StockTransfer.Status.DRAFT:
         raise StockError("This transfer has already been sent.")
-    lines = list(transfer.lines.select_related("product", "product__uom"))
+    # A requested product the store sends none of stays on the transfer at 0, and moves nothing.
+    lines = [
+        line for line in transfer.lines.select_related("product", "product__uom") if line.quantity
+    ]
     if not lines:
-        raise StockError("Add at least one line.", "lines")
+        raise StockError("Add at least one line with a quantity to send.", "lines")
     if not transfer.number:  # sent again after a change: it keeps its number
         transfer.number = next_document_number(transfer.company, "TRF", transfer.date)
     for line in lines:

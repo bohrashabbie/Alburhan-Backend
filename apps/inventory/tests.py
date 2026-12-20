@@ -807,3 +807,72 @@ def test_a_showroom_requests_from_a_store_and_the_store_sends(
 
     own = transfer(showroom, kuwait, sr1, main, downlight, 2)
     assert showroom.post(f"{TRF}{own['id']}/dispatch/").status_code == 200
+
+
+def test_a_store_sending_fewer_than_requested_writes_why(
+    admin_api, kuwait, books, warehouses, showroom1, downlight, make_role, make_user
+):
+    """The showroom asks for 8; the store has to send 5 and says why. The request stays on
+    record next to what was sent, and a product the store sends none of stays at 0."""
+    from rest_framework.test import APIClient
+
+    main, sr1 = warehouses["kw_main"], warehouses["kw_sr1"]
+    opening(admin_api, kuwait, main, downlight, 20, "2")
+    spot = Product.objects.create(
+        sku="SPOT", name="Spot", category=downlight.category, uom=downlight.uom
+    )
+    codes = [f"inventory.transfer.{a}" for a in ("view", "create", "update", "dispatch")]
+    showroom = APIClient()
+    showroom.force_authenticate(make_user((make_role("showroom", *codes), kuwait, showroom1)))
+    keeper = APIClient()
+    keeper.force_authenticate(make_user((make_role("keeper", *codes), kuwait, None)))
+
+    asked = showroom.post(
+        TRF,
+        {
+            "company": kuwait.id,
+            "date": DAY,
+            "from_warehouse": main.id,
+            "to_warehouse": sr1.id,
+            "lines": [
+                {"product": downlight.id, "quantity": "8"},
+                {"product": spot.id, "quantity": "3"},
+            ],
+        },
+        format="json",
+    ).json()
+    assert {ln["product"]: ln["requested_quantity"] for ln in asked["lines"]} == {
+        downlight.id: "8.0000",
+        spot.id: "3.0000",
+    }
+
+    # The store sends 5 downlights and no spots (it takes that line off).
+    changed = keeper.patch(
+        f"{TRF}{asked['id']}/",
+        {"lines": [{"product": downlight.id, "quantity": "5"}]},
+        format="json",
+    )
+    assert changed.status_code == 200, changed.json()
+    lines = {ln["product"]: ln for ln in changed.json()["lines"]}
+    assert lines[downlight.id]["requested_quantity"] == "8.0000"
+    assert lines[downlight.id]["quantity"] == "5.0000"
+    assert lines[spot.id]["quantity"] == "0.0000" and lines[spot.id]["requested_quantity"]
+
+    no_reason = keeper.post(f"{TRF}{asked['id']}/dispatch/", {}, format="json")
+    assert no_reason.status_code == 400 and "remark" in no_reason.json()["fields"]
+    sent = keeper.post(
+        f"{TRF}{asked['id']}/dispatch/", {"remark": "Only 5 in stock, no spots"}, format="json"
+    )
+    assert sent.status_code == 200, sent.json()
+    assert sent.json()["dispatch_note"] == "Only 5 in stock, no spots"
+    assert qty(main, downlight) == 15 and qty(sr1, downlight, "in_transit") == 5
+
+    # Receiving the 5 completes it; the spot line was 0 sent.
+    line_id = lines[downlight.id]["id"]
+    got = admin_api.post(
+        f"{TRF}{asked['id']}/receive/",
+        {"date": DAY, "quantities": {str(sent.json()["lines"][0]["id"]): "5"}},
+        format="json",
+    )
+    assert got.status_code == 200, got.json()
+    assert got.json()["status"] == "received" and line_id

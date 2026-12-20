@@ -162,8 +162,17 @@ class AdjustmentSerializer(DocumentSerializer):
 class TransferLineSerializer(LineProductMixin, serializers.ModelSerializer):
     class Meta:
         model = StockTransferLine
-        fields = ["id", "product", "sku", "product_name", "uom", "quantity", "received_quantity"]
-        read_only_fields = ["id", "received_quantity"]
+        fields = [
+            "id",
+            "product",
+            "sku",
+            "product_name",
+            "uom",
+            "requested_quantity",
+            "quantity",
+            "received_quantity",
+        ]
+        read_only_fields = ["id", "requested_quantity", "received_quantity"]
 
 
 class TransferSerializer(DocumentSerializer):
@@ -184,13 +193,21 @@ class TransferSerializer(DocumentSerializer):
             "to_warehouse",
             "to_warehouse_name",
             "note",
+            "dispatch_note",
             "status",
             "dispatched_at",
             "received_at",
             "lines",
             *AUDIT_FIELDS,
         ]
-        read_only_fields = ["number", "status", "dispatched_at", "received_at", *AUDIT_FIELDS]
+        read_only_fields = [
+            "number",
+            "dispatch_note",
+            "status",
+            "dispatched_at",
+            "received_at",
+            *AUDIT_FIELDS,
+        ]
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
@@ -204,17 +221,56 @@ class TransferSerializer(DocumentSerializer):
             raise serializers.ValidationError(
                 {"to_warehouse": "Transit is tracked automatically; choose the real destination."}
             )
+        # The store may send none of a requested product (0); its request stays on record.
+        requested = (
+            {
+                line.product_id
+                for line in self.instance.lines.all()
+                if line.requested_quantity is not None
+            }
+            if self.instance
+            else set()
+        )
         seen = set()
         for number, line in enumerate(attrs.get("lines") or [], start=1):
             where = f"Line {number}"
             _check_product(line["product"], where)
-            _check_quantity(line["product"], line["quantity"], where)
+            if not (line["quantity"] == 0 and line["product"].pk in requested):
+                _check_quantity(line["product"], line["quantity"], where)
             if line["product"].pk in seen:
                 raise serializers.ValidationError(
                     {"lines": f"{where}: {line['product'].sku} is listed twice."}
                 )
             seen.add(line["product"].pk)
         return attrs
+
+    def _save_lines(self, document, lines):
+        """A showroom asking a store records what it asks for; the store then changes only what
+        it sends, and a requested product it takes off stays on record as 0 sent."""
+        request = self.context.get("request")
+        user = getattr(request, "user", None)
+        source = document.from_warehouse
+        sends = user is None or user.has_erp_permission(
+            "inventory.transfer.dispatch", document.company_id, source.branch_id
+        )
+        before = {
+            line.product_id: line.requested_quantity
+            for line in document.lines.all()
+            if line.requested_quantity is not None
+        }
+        lines = [dict(line) for line in lines]
+        for line in lines:
+            line["requested_quantity"] = (
+                before.get(line["product"].pk) if sends else line["quantity"]
+            )
+        if sends:
+            listed = {line["product"].pk for line in lines}
+            lines += [
+                {"product_id": product, "quantity": Decimal(0), "requested_quantity": asked}
+                for product, asked in before.items()
+                if product not in listed
+            ]
+        super()._save_lines(document, lines)
 
 
 class ReceiveSerializer(serializers.Serializer):

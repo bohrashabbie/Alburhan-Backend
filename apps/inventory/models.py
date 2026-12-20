@@ -258,6 +258,12 @@ class StockTransfer(CompanyScopedModel):
         "organization.Warehouse", on_delete=models.PROTECT, related_name="+"
     )
     note = models.TextField(blank=True)
+    dispatch_note = models.TextField(
+        blank=True,
+        default="",
+        db_default="",
+        help_text=_("The sending store's remark, e.g. why fewer were sent than requested."),
+    )
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
     dispatched_at = models.DateTimeField(null=True, blank=True, editable=False)
     received_at = models.DateTimeField(null=True, blank=True, editable=False)
@@ -271,6 +277,9 @@ class StockTransferLine(models.Model):
     product = models.ForeignKey("catalog.Product", on_delete=models.PROTECT, related_name="+")
     quantity = QuantityField()
     received_quantity = QuantityField()
+    # What a showroom asked a store for; `quantity` is what the store sends. Empty when the
+    # transfer was made by whoever sends it.
+    requested_quantity = QuantityField(null=True, blank=True, default=None)
 
     class Meta:
         ordering = ["id"]
