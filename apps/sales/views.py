@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import django_filters
 from django.db import transaction
 from django.db.models import Prefetch, ProtectedError
@@ -51,6 +53,8 @@ from .services import (
     remove_invoice,
     send_quotation,
 )
+
+ZERO = Decimal(0)
 
 
 def _raise(exc: SalesError):
@@ -525,6 +529,18 @@ class InvoiceViewSet(BranchDocumentViewSet):
 
         new_ids = [row["key"] for row in picked if row["rank"] == 1]
         old_ids = [row["key"] for row in picked if row["rank"] == 0]
+        # What the previous system took back on each of its invoices, as its list showed it.
+        returns = LegacyDocument.objects.filter(
+            company=company, kind=LegacyDocument.Kind.SALE_RETURN
+        )
+        picked_numbers = list(
+            LegacyDocument.objects.filter(pk__in=old_ids).values_list("number", flat=True)
+        )
+        returned_old: dict[str, Decimal] = {}
+        for number, amount in returns.filter(details__invoice__in=picked_numbers).values_list(
+            "details__invoice", "total"
+        ):
+            returned_old[str(number)] = returned_old.get(str(number), ZERO) + (amount or ZERO)
         invoices = {
             row["id"]: {**row, "source": "new"}
             for row in self.get_serializer(self.queryset.filter(pk__in=new_ids), many=True).data
@@ -551,7 +567,7 @@ class InvoiceViewSet(BranchDocumentViewSet):
                 "total": str(doc.total or 0),
                 "amount_paid": str(paid),
                 "amount_due": str(due),
-                "amount_credited": "0",
+                "amount_credited": str(returned_old.get(doc.number, ZERO)),
                 "delivery_status": "",
                 "sale_status": doc.status,
                 "details": doc.details,
@@ -561,7 +577,73 @@ class InvoiceViewSet(BranchDocumentViewSet):
             invoices.get(row["key"]) if row["rank"] == 1 else documents.get(row["key"])
             for row in picked
         ]
-        return Response({"count": total, "results": [row for row in results if row]})
+        return Response(
+            {
+                "count": total,
+                "results": [row for row in results if row],
+                "totals": self._all_totals(company, new, old, returns, carried),
+            }
+        )
+
+    @staticmethod
+    def _all_totals(company, new, old, returns, carried) -> dict:
+        """Grand total, returned, paid and due of every invoice the filters find (all pages),
+        in the company currency, the previous system's included as its list showed them."""
+        from django.db.models import DecimalField, ExpressionWrapper, F, Sum
+
+        from apps.core.fields import round_money
+        from apps.organization.services import currency_decimals
+
+        def base(field):
+            return Sum(
+                ExpressionWrapper(
+                    F(field) * F("exchange_rate"),
+                    output_field=DecimalField(max_digits=24, decimal_places=6),
+                ),
+                default=ZERO,
+            )
+
+        mine = new.order_by().aggregate(
+            total=base("total"), paid=base("amount_paid"), returned=base("amount_credited")
+        )
+        theirs = old.order_by().aggregate(
+            total=Sum("total", default=ZERO),
+            paid=Sum("paid", default=ZERO),
+            due=Sum("due", default=ZERO),
+        )
+        back = returns.filter(details__invoice__in=old.order_by().values("number")).aggregate(
+            total=Sum("total", default=ZERO)
+        )["total"]
+        # A debt carried over: what has been paid on it here, and what is still owed now.
+        extra_paid = due_now = ZERO
+        for number, due in old.filter(number__in=list(carried)).values_list("number", "due"):
+            live = carried[number]
+            extra_paid += live["amount_paid"]
+            due_now += (live["total"] - live["amount_paid"] - live["amount_credited"]) - (
+                due or ZERO
+            )
+        decimals = currency_decimals(company.currency_id)
+        total = mine["total"] + theirs["total"]
+        paid = mine["paid"] + theirs["paid"] + extra_paid
+        returned = mine["returned"] + back
+        # Drafts and cancelled invoices are owed by nobody.
+        owed = (
+            new.order_by()
+            .exclude(status__in=(Invoice.Status.DRAFT, Invoice.Status.CANCELLED))
+            .aggregate(
+                total=base("total"), paid=base("amount_paid"), returned=base("amount_credited")
+            )
+        )
+        due = (owed["total"] - owed["paid"] - owed["returned"]) + theirs["due"] + due_now
+        return {
+            key: str(round_money(value, decimals))
+            for key, value in (
+                ("total", total),
+                ("returned", returned),
+                ("paid", paid),
+                ("due", due),
+            )
+        }
 
     def perform_destroy(self, instance):
         # Shop staff may hold "delete invoices" through an old role; only an administrator of

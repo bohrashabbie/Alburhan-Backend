@@ -758,7 +758,7 @@ def register_manual_product(
             date=timezone.localdate(),
             warehouse=warehouse,
             reason=StockAdjustment.Reason.CORRECTION,
-            note=f"{product.sku} added to the catalogue from a transfer",
+            note=f"{product.sku} added to the catalogue from {source}",
             created_by=user,
             updated_by=user,
         )

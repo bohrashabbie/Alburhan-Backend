@@ -1441,3 +1441,32 @@ def test_old_delivery_note_can_be_returned(admin_api, kuwait, stocked, downlight
     assert StockMove.objects.order_by("id").last().quantity == -2
     listed = admin_api.get(f"{base}all/?company={kuwait.id}&search=dn-20261217104251").json()
     assert [row["source"] for row in listed["results"]] == ["old"]
+
+
+def test_invoice_list_totals_every_page(admin_api, kuwait, books, showroom1, customer, downlight):
+    """Under the invoice list: grand total, returned, paid and due of everything the filters find,
+    old invoices included with what the old system took back on them."""
+    from apps.reports.models import LegacyDocument
+
+    post_invoice(admin_api, kuwait, showroom1, customer, [line(downlight, "2", "10")])
+    LegacyDocument.objects.create(
+        company=kuwait, kind="sale", number="inv-9", date=date(2026, 1, 5), total=20, paid=20, due=0
+    )
+    LegacyDocument.objects.create(
+        company=kuwait,
+        kind="sale_return",
+        number="Ret-1",
+        date=date(2026, 1, 6),
+        total=5,
+        details={"invoice": "inv-9"},
+    )
+    body = admin_api.get(f"{INV}all/?company={kuwait.id}&page_size=1").json()
+    assert body["count"] == 2
+    assert body["totals"] == {
+        "total": "40.000",
+        "returned": "5.000",
+        "paid": "20.000",
+        "due": "20.000",
+    }
+    old = admin_api.get(f"{INV}all/?company={kuwait.id}&search=inv-9").json()["results"][0]
+    assert old["amount_credited"] == "5.000"

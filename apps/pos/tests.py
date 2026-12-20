@@ -965,3 +965,32 @@ def test_till_bill_on_an_earlier_date(admin_api, kuwait, register, downlight):
     assert invoice.date == day
     assert all(note.date == day for note in invoice.deliveries.all())
     assert sell(timezone.localdate() + timedelta(days=1)).status_code == 400
+
+
+def test_till_adds_a_product_not_in_the_catalogue(admin_api, register, downlight):
+    """Sold at the till before it was ever set up: it joins the catalogue with its price, and
+    the pieces in hand are booked into the till's store at the cost given."""
+    offered = admin_api.get(f"{REG}{register.id}/manual-product/", {"list": "categories"}).json()
+    assert [c["name"] for c in offered["results"]] == ["Downlights"]
+    units = admin_api.get(f"{REG}{register.id}/manual-product/", {"list": "units"}).json()
+    assert downlight.uom_id in [u["id"] for u in units["results"]]
+    made = admin_api.post(
+        f"{REG}{register.id}/manual-product/",
+        {
+            "name": "Garden spike 7W",
+            "category": downlight.category_id,
+            "uom": downlight.uom_id,
+            "quantity": "3",
+            "unit_cost": "1.250",
+            "price": "4.000",
+        },
+        format="json",
+    )
+    assert made.status_code == 201, made.json()
+    product = made.json()["product"]
+    assert product["sku"] == "GARDEN-SPIKE-7W"
+    assert product["price"] == "4.000" and product["stock"] == "3"
+    move = StockMove.objects.get(product_id=product["id"])
+    assert move.warehouse_id == register.warehouse_id and move.value == Decimal("3.750")
+    listed = admin_api.get(f"{REG}{register.id}/catalog/", {"search": "garden"}).json()
+    assert [p["sku"] for p in listed["products"]] == ["GARDEN-SPIKE-7W"]

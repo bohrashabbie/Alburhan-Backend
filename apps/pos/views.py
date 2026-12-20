@@ -3,6 +3,7 @@ from decimal import Decimal
 import django_filters
 from django.db.models import Prefetch
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
@@ -59,6 +60,7 @@ class RegisterViewSet(CompanyScopedModelViewSet):
         "stock": "pos.sale.create",
         "stores": "pos.sale.create",
         "today": "pos.sale.create",
+        "manual_product": "pos.sale.create",
     }
     branch_lookup = "branch"
     branch_field = "branch"
@@ -86,6 +88,63 @@ class RegisterViewSet(CompanyScopedModelViewSet):
                 featured=request.query_params.get("featured") in ("1", "true"),
             )
         )
+
+    @action(detail=True, methods=["get", "post"], url_path="manual-product")
+    def manual_product(self, request, pk=None):
+        """GET ?list=categories|units: what the new-product form offers, for a cashier who
+        can't open the catalogue itself.
+
+        POST: a product the customer is buying that isn't in the catalogue yet: it is added to the
+        catalogue, the pieces in hand are booked into the till's store (so the sale doesn't run
+        the store below zero) and, with a price, it goes on the till's price list. Answers with
+        the product as the till lists it."""
+        from django.db import transaction
+
+        from apps.catalog.models import PriceListItem
+        from apps.inventory.serializers import ManualProductSerializer
+        from apps.inventory.services import StockError, register_manual_product
+
+        from .services import price_list_for
+
+        register = get_object_or_404(self.get_queryset(), pk=pk)
+        if request.method == "GET":
+            from apps.catalog.models import ProductCategory, UnitOfMeasure
+            from apps.catalog.serializers import ProductCategorySerializer, UnitOfMeasureSerializer
+
+            if request.query_params.get("list") == "units":
+                rows = UnitOfMeasureSerializer(
+                    UnitOfMeasure.objects.filter(is_active=True), many=True
+                ).data
+            else:
+                rows = ProductCategorySerializer(
+                    ProductCategory.objects.filter(is_active=True),
+                    many=True,
+                    context={"request": request},
+                ).data
+            return Response({"count": len(rows), "next": None, "previous": None, "results": rows})
+        data = ManualProductSerializer(data={**request.data, "warehouse": register.warehouse_id})
+        data.is_valid(raise_exception=True)
+        try:
+            price = Decimal(str(request.data.get("price") or 0))
+        except ArithmeticError as exc:
+            raise ValidationError({"price": "Give the price as a number."}) from exc
+        if price < 0:
+            raise ValidationError({"price": "The price can't be negative."})
+        try:
+            with transaction.atomic():
+                product, _ = register_manual_product(
+                    request.user, data.validated_data, source="the till"
+                )
+                price_list = price_list_for(register, timezone.localdate())
+                if price > 0 and price_list is not None:
+                    PriceListItem.objects.create(
+                        price_list=price_list, product=product, unit_price=price
+                    )
+        except StockError as exc:
+            raise ValidationError({exc.field or "detail": exc.message}) from exc
+        listed = register_catalog(register, search=product.sku, limit=20)["products"]
+        found = next((row for row in listed if row["id"] == product.pk), None)
+        return Response({"product": found}, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=["get"])
     def stock(self, request, pk=None):
