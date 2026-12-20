@@ -3,6 +3,7 @@ from decimal import Decimal
 import django_filters
 from django.db import transaction
 from django.db.models import Prefetch, ProtectedError
+from django.db.models.fields.json import KT
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from drf_spectacular.utils import extend_schema
@@ -530,15 +531,17 @@ class InvoiceViewSet(BranchDocumentViewSet):
         new_ids = [row["key"] for row in picked if row["rank"] == 1]
         old_ids = [row["key"] for row in picked if row["rank"] == 0]
         # What the previous system took back on each of its invoices, as its list showed it.
+        # The invoice number a return names, as text (a JSON value won't compare with text in
+        # Postgres).
         returns = LegacyDocument.objects.filter(
             company=company, kind=LegacyDocument.Kind.SALE_RETURN
-        )
+        ).annotate(for_invoice=KT("details__invoice"))
         picked_numbers = list(
             LegacyDocument.objects.filter(pk__in=old_ids).values_list("number", flat=True)
         )
         returned_old: dict[str, Decimal] = {}
-        for number, amount in returns.filter(details__invoice__in=picked_numbers).values_list(
-            "details__invoice", "total"
+        for number, amount in returns.filter(for_invoice__in=picked_numbers).values_list(
+            "for_invoice", "total"
         ):
             returned_old[str(number)] = returned_old.get(str(number), ZERO) + (amount or ZERO)
         invoices = {
@@ -611,7 +614,7 @@ class InvoiceViewSet(BranchDocumentViewSet):
             paid=Sum("paid", default=ZERO),
             due=Sum("due", default=ZERO),
         )
-        back = returns.filter(details__invoice__in=old.order_by().values("number")).aggregate(
+        back = returns.filter(for_invoice__in=old.order_by().values("number")).aggregate(
             total=Sum("total", default=ZERO)
         )["total"]
         # A debt carried over: what has been paid on it here, and what is still owed now.
