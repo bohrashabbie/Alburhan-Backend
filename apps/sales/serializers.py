@@ -240,9 +240,21 @@ class SalesDocumentSerializer(serializers.ModelSerializer):
             if quantity <= 0:
                 raise serializers.ValidationError({"lines": f"{where}: quantity must be positive."})
             if not product.uom.allow_decimal and quantity != quantity.to_integral_value():
-                raise serializers.ValidationError(
-                    {"lines": f"{where}: {product.sku} is sold in whole {product.uom.code}."}
-                )
+                if "restock" in line:
+                    # A return: part of a piece can be given back as money (a price correction),
+                    # but only whole pieces go back on the shelf.
+                    if line["restock"]:
+                        raise serializers.ValidationError(
+                            {
+                                "lines": f"{where}: {product.name} goes back to stock in whole "
+                                f"{product.uom.code} (1, 2, 3…). To give back money only, untick "
+                                "Return to stock."
+                            }
+                        )
+                else:
+                    raise serializers.ValidationError(
+                        {"lines": f"{where}: {product.sku} is sold in whole {product.uom.code}."}
+                    )
             if (line.get("unit_price") or ZERO) < 0:
                 raise serializers.ValidationError(
                     {"lines": f"{where}: the price can't be negative."}

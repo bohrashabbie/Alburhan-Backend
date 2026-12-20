@@ -1470,3 +1470,45 @@ def test_invoice_list_totals_every_page(admin_api, kuwait, books, showroom1, cus
     }
     old = admin_api.get(f"{INV}all/?company={kuwait.id}&search=inv-9").json()["results"][0]
     assert old["amount_credited"] == "5.000"
+
+
+def test_return_of_part_of_a_piece_is_money_only(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    """Half a lamp can't go back on the shelf, but half its price can be given back."""
+    invoice = post_invoice(
+        admin_api, kuwait, showroom1, customer, [line(downlight, "2", "10")], warehouse=stocked.id
+    )
+    inv_line = invoice["lines"][0]
+
+    def credit(restock):
+        return admin_api.post(
+            CN,
+            {
+                "company": kuwait.id,
+                "date": DAY,
+                "branch": showroom1.id,
+                "customer": customer.id,
+                "currency": "KWD",
+                "invoice": invoice["id"],
+                "warehouse": stocked.id,
+                "reason": "Price correction",
+                "lines": [
+                    {
+                        **line(downlight, "0.5", "10"),
+                        "invoice_line": inv_line["id"],
+                        "restock": restock,
+                    }
+                ],
+            },
+            format="json",
+        )
+
+    refused = credit(True)
+    assert refused.status_code == 400
+    assert "untick Return to stock" in str(refused.json())
+    money_only = credit(False)
+    assert money_only.status_code == 201, money_only.json()
+    posted = admin_api.post(f"{CN}{money_only.json()['id']}/post/")
+    assert posted.status_code == 200, posted.json()
+    assert posted.json()["total"] == "5.000"
