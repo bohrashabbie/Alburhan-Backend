@@ -2,8 +2,9 @@ from decimal import Decimal
 
 import django_filters
 from django.db import transaction
-from django.db.models import Prefetch, ProtectedError
+from django.db.models import CharField, Prefetch, ProtectedError
 from django.db.models.fields.json import KT
+from django.db.models.functions import Cast
 from django.utils import timezone
 from django.utils.dateparse import parse_date
 from drf_spectacular.utils import extend_schema
@@ -535,7 +536,7 @@ class InvoiceViewSet(BranchDocumentViewSet):
         # Postgres).
         returns = LegacyDocument.objects.filter(
             company=company, kind=LegacyDocument.Kind.SALE_RETURN
-        ).annotate(for_invoice=KT("details__invoice"))
+        ).annotate(for_invoice=Cast(KT("details__invoice"), CharField()))
         picked_numbers = list(
             LegacyDocument.objects.filter(pk__in=old_ids).values_list("number", flat=True)
         )
