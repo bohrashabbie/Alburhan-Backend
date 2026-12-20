@@ -780,3 +780,30 @@ def test_received_transfer_is_changed_and_deleted(admin_api, kuwait, books, ware
     assert admin_api.delete(f"{TRF}{draft['id']}/").status_code == 204
     assert qty(main, downlight) == 20 and qty(sr1, downlight) == 0
     assert ProductCost.objects.get(company=kuwait, product=downlight).value == Decimal("40.000")
+
+
+def test_a_showroom_requests_from_a_store_and_the_store_sends(
+    admin_api, kuwait, books, warehouses, showroom1, downlight, make_role, make_user
+):
+    """A showroom sends from its own showroom, but from a store it only asks: the request waits
+    as a draft until the storekeeper (a company-wide role) releases it."""
+    from rest_framework.test import APIClient
+
+    main, sr1 = warehouses["kw_main"], warehouses["kw_sr1"]
+    opening(admin_api, kuwait, main, downlight, 20, "2")
+    opening(admin_api, kuwait, sr1, downlight, 5, "2")
+    codes = [f"inventory.transfer.{a}" for a in ("view", "create", "update", "dispatch")]
+    showroom = APIClient()
+    showroom.force_authenticate(make_user((make_role("showroom", *codes), kuwait, showroom1)))
+    keeper = APIClient()
+    keeper.force_authenticate(make_user((make_role("keeper", *codes), kuwait, None)))
+
+    request = transfer(showroom, kuwait, main, sr1, downlight, 8)
+    refused = showroom.post(f"{TRF}{request['id']}/dispatch/")
+    assert refused.status_code == 403 and "Main sends this itself" in str(refused.json())
+    assert request["id"] in [row["id"] for row in keeper.get(TRF).json()["results"]]
+    released = keeper.post(f"{TRF}{request['id']}/dispatch/")
+    assert released.status_code == 200 and released.json()["status"] == "in_transit"
+
+    own = transfer(showroom, kuwait, sr1, main, downlight, 2)
+    assert showroom.post(f"{TRF}{own['id']}/dispatch/").status_code == 200

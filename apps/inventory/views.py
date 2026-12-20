@@ -227,8 +227,15 @@ class TransferViewSet(CompanyScopedModelViewSet):
     @action(detail=True, methods=["post"], url_path="dispatch")
     def send(self, request, pk=None):
         transfer = self.get_object()
-        if not self._may("inventory.transfer.dispatch", transfer.company_id):
-            raise PermissionDenied("You can't send stock from that warehouse.")
+        source = transfer.from_warehouse
+        # The keeper of the sending warehouse releases the goods: a showroom sends from its own
+        # showroom, but from a store it only asks (saves the transfer) and the store sends it.
+        if not request.user.has_erp_permission(
+            "inventory.transfer.dispatch", transfer.company_id, source.branch_id
+        ):
+            raise PermissionDenied(
+                f"{source.name} sends this itself: the transfer is saved as a request for it."
+            )
         try:
             dispatch_transfer(transfer, request.user)
         except StockError as exc:
