@@ -267,6 +267,15 @@ class StockTransfer(CompanyScopedModel):
     status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
     dispatched_at = models.DateTimeField(null=True, blank=True, editable=False)
     received_at = models.DateTimeField(null=True, blank=True, editable=False)
+    # The request for what a store could not send yet: it waits as a new request, linked here.
+    rest_of = models.ForeignKey(
+        "self",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        editable=False,
+        related_name="rests",
+    )
 
     class Meta:
         ordering = ["-date", "-id"]

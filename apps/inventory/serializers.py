@@ -180,6 +180,15 @@ class TransferSerializer(DocumentSerializer):
     lines = TransferLineSerializer(many=True)
     from_warehouse_name = serializers.CharField(source="from_warehouse.name", read_only=True)
     to_warehouse_name = serializers.CharField(source="to_warehouse.name", read_only=True)
+    rest_of_number = serializers.CharField(source="rest_of.number", read_only=True, default=None)
+    rests = serializers.SerializerMethodField()
+
+    def get_rests(self, transfer) -> list[dict]:
+        """The requests still open for what this transfer could not bring."""
+        return [
+            {"id": rest.pk, "number": rest.number, "status": rest.status}
+            for rest in transfer.rests.all()
+        ]
 
     class Meta:
         model = StockTransfer
@@ -194,6 +203,9 @@ class TransferSerializer(DocumentSerializer):
             "to_warehouse_name",
             "note",
             "dispatch_note",
+            "rest_of",
+            "rest_of_number",
+            "rests",
             "status",
             "dispatched_at",
             "received_at",
@@ -203,6 +215,7 @@ class TransferSerializer(DocumentSerializer):
         read_only_fields = [
             "number",
             "dispatch_note",
+            "rest_of",
             "status",
             "dispatched_at",
             "received_at",

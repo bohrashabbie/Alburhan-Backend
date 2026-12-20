@@ -151,11 +151,12 @@ class AdjustmentViewSet(WarehouseDocumentViewSet):
 
 class TransferViewSet(CompanyScopedModelViewSet):
     queryset = StockTransfer.objects.select_related(
-        "from_warehouse", "to_warehouse"
+        "from_warehouse", "to_warehouse", "rest_of"
     ).prefetch_related(
         Prefetch(
             "lines", queryset=StockTransferLine.objects.select_related("product", "product__uom")
-        )
+        ),
+        "rests",
     )
     serializer_class = serializers.TransferSerializer
     permission_resource = "inventory.transfer"
@@ -252,15 +253,44 @@ class TransferViewSet(CompanyScopedModelViewSet):
                     "Write the reason in the remark."
                 }
             )
+        keep_rest = str(request.data.get("keep_rest", True)).lower() not in ("false", "0", "")
         try:
             with transaction.atomic():
                 if remark:
                     transfer.dispatch_note = remark
                     transfer.save(update_fields=["dispatch_note"])
-                dispatch_transfer(transfer, request.user)
+                # Sending gives the transfer its number, which the rest's note names.
+                transfer = dispatch_transfer(transfer, request.user)
+                if short and keep_rest:
+                    self._request_the_rest(transfer, short, request.user)
         except StockError as exc:
             _raise(exc)
         return Response(self.get_serializer(self.get_queryset().get(pk=pk)).data)
+
+    @staticmethod
+    def _request_the_rest(transfer, short, user):
+        """What the store could not send stays asked for: a new request from the same store to
+        the same place, for the rest, that the store sends when it has the stock."""
+        rest = StockTransfer.objects.create(
+            company=transfer.company,
+            date=timezone.localdate(),
+            from_warehouse=transfer.from_warehouse,
+            to_warehouse=transfer.to_warehouse,
+            note=f"Rest of {transfer.number}",
+            rest_of=transfer,
+            created_by=transfer.created_by or user,
+            updated_by=user,
+        )
+        StockTransferLine.objects.bulk_create(
+            StockTransferLine(
+                transfer=rest,
+                product=line.product,
+                quantity=line.requested_quantity - line.quantity,
+                requested_quantity=line.requested_quantity - line.quantity,
+            )
+            for line in short
+        )
+        return rest
 
     @extend_schema(request=serializers.ReceiveSerializer)
     @action(detail=True, methods=["post"])

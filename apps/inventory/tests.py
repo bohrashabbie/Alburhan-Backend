@@ -866,6 +866,18 @@ def test_a_store_sending_fewer_than_requested_writes_why(
     assert sent.status_code == 200, sent.json()
     assert sent.json()["dispatch_note"] == "Only 5 in stock, no spots"
     assert qty(main, downlight) == 15 and qty(sr1, downlight, "in_transit") == 5
+    # The rest (3 downlights, 3 spots) waits as a new request from the same store.
+    rest_id = sent.json()["rests"][0]["id"]
+    rest = keeper.get(f"{TRF}{rest_id}/").json()
+    assert rest["status"] == "draft" and rest["rest_of_number"] == sent.json()["number"]
+    assert rest["note"] == f"Rest of {sent.json()['number']}"
+    assert rest["from_warehouse"] == main.id and rest["to_warehouse"] == sr1.id
+    assert {ln["product"]: ln["requested_quantity"] for ln in rest["lines"]} == {
+        downlight.id: "3.0000",
+        spot.id: "3.0000",
+    }
+    opening(admin_api, kuwait, main, spot, 5, "1")  # the spots arrive; the store sends the rest
+    assert keeper.post(f"{TRF}{rest_id}/dispatch/", {}, format="json").status_code == 200
 
     # Receiving the 5 completes it; the spot line was 0 sent.
     line_id = lines[downlight.id]["id"]
@@ -876,3 +888,27 @@ def test_a_store_sending_fewer_than_requested_writes_why(
     )
     assert got.status_code == 200, got.json()
     assert got.json()["status"] == "received" and line_id
+
+
+def test_a_store_can_close_what_it_will_not_send(
+    admin_api, kuwait, books, warehouses, showroom1, downlight, make_role, make_user
+):
+    from rest_framework.test import APIClient
+
+    main, sr1 = warehouses["kw_main"], warehouses["kw_sr1"]
+    opening(admin_api, kuwait, main, downlight, 20, "2")
+    codes = [f"inventory.transfer.{a}" for a in ("view", "create", "update", "dispatch")]
+    showroom = APIClient()
+    showroom.force_authenticate(make_user((make_role("showroom", *codes), kuwait, showroom1)))
+    asked = transfer(showroom, kuwait, main, sr1, downlight, 8)
+    admin_api.patch(
+        f"{TRF}{asked['id']}/",
+        {"lines": [{"product": downlight.id, "quantity": "5"}]},
+        format="json",
+    )
+    sent = admin_api.post(
+        f"{TRF}{asked['id']}/dispatch/",
+        {"remark": "Discontinued", "keep_rest": False},
+        format="json",
+    )
+    assert sent.status_code == 200 and sent.json()["rests"] == []
