@@ -328,14 +328,26 @@ def test_cannot_receive_more_than_sent(admin_api, kuwait, books, warehouses, dow
     assert response.status_code == 400
 
 
-def test_transfer_respects_reservations(admin_api, kuwait, books, warehouses, downlight):
+def test_a_transfer_is_not_blocked_by_missing_or_reserved_stock(
+    admin_api, kuwait, books, warehouses, downlight
+):
     main, sr1 = warehouses["kw_main"], warehouses["kw_sr1"]
     opening(admin_api, kuwait, main, downlight, 10, "2")
     reserve(kuwait, main, downlight, Decimal(7), reference="PRJ-1")
-    draft = transfer(admin_api, kuwait, main, sr1, downlight, 5)
-    response = admin_api.post(f"{TRF}{draft['id']}/dispatch/")
-    assert response.status_code == 400
-    assert "Only 3" in response.json()["fields"]["lines"]
+    draft = transfer(admin_api, kuwait, main, sr1, downlight, 25)
+    assert admin_api.post(f"{TRF}{draft['id']}/dispatch/").status_code == 200
+    assert qty(main, downlight) == -15
+    assert qty(sr1, downlight, "in_transit") == 25
+    received = admin_api.post(
+        f"{TRF}{draft['id']}/receive/",
+        {"date": DAY, "quantities": {str(draft["lines"][0]["id"]): "25"}},
+        format="json",
+    )
+    assert received.status_code == 200, received.json()
+    assert (qty(main, downlight), qty(sr1, downlight)) == (-15, 25)
+    # Goods arriving later bring the store back up; the company's total is right all along.
+    opening(admin_api, kuwait, main, downlight, 20, "2")
+    assert qty(main, downlight) == 5
 
 
 def test_transfer_needs_two_different_warehouses_of_same_company(

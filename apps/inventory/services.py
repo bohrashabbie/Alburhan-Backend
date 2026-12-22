@@ -308,7 +308,10 @@ def clear_minus(company, warehouse, products, on_date: date, user=None, why: str
 
 @transaction.atomic
 def dispatch_transfer(transfer: StockTransfer, user=None) -> StockTransfer:
-    """Transfer Out: stock leaves the source and shows as in transit at the destination."""
+    """Transfer Out: stock leaves the source and shows as in transit at the destination.
+
+    A shortage never blocks it: the goods are on the van whatever the books say, so the sending
+    store goes below zero (or into reserved goods) and the form warns before sending."""
     transfer = (
         StockTransfer.objects.select_for_update()
         .select_related("company", "from_warehouse", "to_warehouse")
@@ -325,15 +328,6 @@ def dispatch_transfer(transfer: StockTransfer, user=None) -> StockTransfer:
     if not transfer.number:  # sent again after a change: it keeps its number
         transfer.number = next_document_number(transfer.company, "TRF", transfer.date)
     for line in lines:
-        free = available_quantity(transfer.from_warehouse, line.product) - reserved_quantity(
-            transfer.from_warehouse, line.product
-        )
-        if line.quantity > free:
-            raise StockError(
-                f"Only {_qty(max(free, ZERO))} {line.product.sku} free in {transfer.from_warehouse.name} "
-                "(the rest is reserved or missing).",
-                "lines",
-            )
         common = {
             "on_date": transfer.date,
             "move_type": StockMove.MoveType.TRANSFER_OUT,
@@ -348,6 +342,7 @@ def dispatch_transfer(transfer: StockTransfer, user=None) -> StockTransfer:
             line.product,
             StockStatus.AVAILABLE,
             -line.quantity,
+            allow_negative=True,
             **common,
         )
         move(
