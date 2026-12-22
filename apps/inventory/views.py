@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import django_filters
 from django.db import transaction
 from django.db.models import Prefetch, Q
@@ -31,6 +33,7 @@ from .services import (
     StockError,
     dispatch_transfer,
     fill_count,
+    free_stock,
     post_adjustment,
     post_count,
     receive_transfer,
@@ -417,7 +420,9 @@ class ReservationViewSet(
     mixins.ListModelMixin,
     viewsets.GenericViewSet,
 ):
-    queryset = Reservation.objects.select_related("warehouse", "product", "product__uom")
+    queryset = Reservation.objects.select_related(
+        "warehouse", "product", "product__uom", "created_by"
+    )
     serializer_class = serializers.ReservationSerializer
     permission_resource = "inventory.reservation"
     action_permissions = {"release": "inventory.reservation.delete"}
@@ -444,6 +449,29 @@ class ReservationViewSet(
         except StockError as exc:
             _raise(exc)
         serializer.instance = reservation
+
+    def get_queryset(self):
+        # Goods are reserved in the company's stores, not in the store of the person reserving:
+        # whoever may see reservations sees them wherever the goods are.
+        if self.action not in ("list", "retrieve") or self.request.user.is_superuser:
+            return super().get_queryset()
+        return self.queryset.filter(
+            company__in=companies_with(self.request.user, "inventory.reservation.view")
+        )
+
+    def list(self, request, *args, **kwargs):
+        """Each reservation also says which customer it is for."""
+        from apps.sales.models import Invoice, Quotation
+
+        response = super().list(request, *args, **kwargs)
+        rows = response.data["results"] if isinstance(response.data, dict) else response.data
+        for kind, model in (("sales.quotation", Quotation), ("sales.invoice", Invoice)):
+            ids = {row["source_id"] for row in rows if row["source_type"] == kind}
+            names = dict(model.objects.filter(pk__in=ids).values_list("pk", "customer__name"))
+            for row in rows:
+                if row["source_type"] == kind:
+                    row["customer_name"] = names.get(row["source_id"], "")
+        return response
 
     def _unmark_source(self, reservation):
         """The quotation or invoice no longer shows "stock held" once nothing is held for it."""
@@ -507,6 +535,61 @@ class MoveViewSet(CompanyScopedViewSetMixin, mixins.ListModelMixin, viewsets.Gen
     search_fields = ["product__sku", "product__name", "reference"]
 
 
+def _sees_reserved(user, company) -> bool:
+    """Reserved stock is shown to the Outdoor store and the office only; everybody else sees
+    what is free to give."""
+    return user.is_superuser or company.pk in companies_with(user, "inventory.reservation.view")
+
+
+class AvailableView(APIView):
+    """GET /inventory/available/?company=&products=1,2,3: how much of each product can be given,
+    in all stores and store by store, for every screen where a product is chosen."""
+
+    permission_classes = [ErpPermission]
+    action_permissions = {"api": "catalog.product.view"}
+    action = "api"
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter("company", int, required=True),
+            OpenApiParameter("products", str, required=True, description="ids, comma separated"),
+        ],
+        responses=None,
+    )
+    def get(self, request):
+        from apps.catalog.models import Product
+
+        raw = request.query_params.get("company") or ""
+        if not raw.isdigit() or int(raw) not in request.user.allowed_company_ids():
+            raise PermissionDenied("You do not work in that company.")
+        company = Company.objects.get(pk=raw)
+        asked = (request.query_params.get("products") or "").split(",")
+        ids = [int(part) for part in asked if part.strip().isdigit()][:200]
+        goods = Product.objects.filter(pk__in=ids, product_type="stock").values_list(
+            "pk", "uom__code"
+        )
+        found = free_stock(company, ids)
+        sees_reserved = _sees_reserved(request.user, company)
+        return Response(
+            {
+                str(pk): {
+                    "uom": uom,
+                    "free": str(sum((row["free"] for row in found.get(pk, [])), Decimal(0))),
+                    "stores": [
+                        {
+                            **row,
+                            "free": str(row["free"]),
+                            "reserved": str(row["reserved"]) if sees_reserved else None,
+                        }
+                        for row in found.get(pk, [])
+                        if row["free"] or sees_reserved
+                    ],
+                }
+                for pk, uom in goods
+            }
+        )
+
+
 class StockLevelsView(APIView):
     permission_classes = [ErpPermission]
     action_permissions = {"api": "inventory.stock.view"}
@@ -534,6 +617,9 @@ class StockLevelsView(APIView):
             else None
         )
         rows = stock_levels(company, warehouses, product_filter)
+        if not _sees_reserved(request.user, company):
+            for row in rows:
+                row["reserved"] = None
         return Response(
             {"currency": company.currency_id, "as_of": timezone.localdate(), "rows": rows}
         )
@@ -598,7 +684,11 @@ class ItemOverviewView(APIView):
         if product is None:
             raise NotFound("Product not found.")
         warehouses = _warehouse_ids(request, company, "inventory.stock.view")
-        return Response(item_overview(company, product, warehouses))
+        card = item_overview(company, product, warehouses)
+        if not _sees_reserved(request.user, company):
+            for row in [card["totals"], *card["warehouses"]]:
+                row["reserved"] = None
+        return Response(card)
 
 
 class StockEntryView(APIView):

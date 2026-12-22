@@ -388,6 +388,13 @@ class CountSerializer(DocumentSerializer):
 
 class ReservationSerializer(LineProductMixin, serializers.ModelSerializer):
     warehouse_name = serializers.CharField(source="warehouse.name", read_only=True)
+    reserved_by = serializers.SerializerMethodField()
+
+    def get_reserved_by(self, row) -> str:
+        person = row.created_by
+        return (
+            f"{person.first_name} {person.last_name}".strip() or person.username if person else ""
+        )
 
     class Meta:
         model = Reservation
@@ -405,6 +412,7 @@ class ReservationSerializer(LineProductMixin, serializers.ModelSerializer):
             "reference",
             "source_type",
             "source_id",
+            "reserved_by",
             *AUDIT_FIELDS,
         ]
         read_only_fields = ["status", "source_type", "source_id", *AUDIT_FIELDS]

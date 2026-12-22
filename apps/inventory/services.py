@@ -13,6 +13,7 @@ from apps.accounting.models import AccountingSettings
 from apps.accounting.services import LineSpec, PostingError, create_and_post
 from apps.catalog.models import Product
 from apps.core.fields import round_money
+from apps.organization.models import Warehouse
 from apps.organization.services import currency_decimals, next_document_number
 
 from .models import (
@@ -658,6 +659,49 @@ def stock_levels(company, warehouse_ids=None, product_filter: Q | None = None) -
         result.append(row)
     result.sort(key=lambda r: (r["sku"], r["warehouse_name"]))
     return result
+
+
+def free_stock(company, product_ids) -> dict[int, list[dict]]:
+    """What can still be given of each stock product, store by store: on hand less reserved.
+    Stores that have none are left out."""
+    stores: dict[int, dict[int, dict]] = {}
+    held = {
+        (row["product_id"], row["warehouse_id"]): row["total"]
+        for row in Reservation.objects.filter(
+            company=company, product_id__in=product_ids, status=Reservation.Status.ACTIVE
+        )
+        .values("product_id", "warehouse_id")
+        .annotate(total=Sum("quantity"))
+    }
+    names = {
+        warehouse.pk: warehouse
+        for warehouse in Warehouse.objects.filter(company=company, is_active=True).exclude(
+            warehouse_type=Warehouse.WarehouseType.TRANSIT
+        )
+    }
+    on_hand = {
+        (row["product_id"], row["warehouse_id"]): row["quantity"]
+        for row in StockBalance.objects.filter(
+            company=company, product_id__in=product_ids, status=StockStatus.AVAILABLE
+        ).values("product_id", "warehouse_id", "quantity")
+    }
+    for product_id, warehouse_id in on_hand.keys() | held.keys():
+        warehouse = names.get(warehouse_id)
+        quantity = on_hand.get((product_id, warehouse_id), ZERO)
+        reserved = held.get((product_id, warehouse_id), ZERO)
+        if warehouse is None or (not quantity and not reserved):
+            continue
+        stores.setdefault(product_id, {})[warehouse_id] = {
+            "warehouse": warehouse_id,
+            "name": warehouse.name,
+            "name_ar": warehouse.name_ar,
+            "free": quantity - reserved,
+            "reserved": reserved,
+        }
+    return {
+        product_id: sorted(rows.values(), key=lambda row: (-row["free"], row["name"]))
+        for product_id, rows in stores.items()
+    }
 
 
 def reorder_suggestions(company, warehouse_ids=None) -> list[dict]:

@@ -912,3 +912,36 @@ def test_a_store_can_close_what_it_will_not_send(
         format="json",
     )
     assert sent.status_code == 200 and sent.json()["rests"] == []
+
+
+def test_available_shows_what_can_be_given_and_reserved_only_to_those_who_may_see_it(
+    api, admin_api, make_user, make_role, kuwait, books, warehouses, downlight
+):
+    main = warehouses["kw_main"]
+    opening(admin_api, kuwait, main, downlight, "10", "2")
+    reserve(kuwait, main, downlight, Decimal(4), reference="INV-1")
+    url = f"/api/v1/inventory/available/?company={kuwait.id}&products={downlight.id}"
+    found = admin_api.get(url).json()[str(downlight.id)]
+    assert Decimal(found["free"]) == 6
+    assert found["stores"][0]["warehouse"] == main.id
+    assert Decimal(found["stores"][0]["reserved"]) == 4
+
+    role = make_role("shop", "catalog.product.view", "inventory.stock.view")
+    api.force_authenticate(make_user((role, kuwait, None)))
+    found = api.get(url).json()[str(downlight.id)]
+    assert Decimal(found["free"]) == 6 and found["stores"][0]["reserved"] is None
+    rows = api.get(f"/api/v1/inventory/stock/?company={kuwait.id}").json()["rows"]
+    assert rows[0]["reserved"] is None and Decimal(rows[0]["free"]) == 6
+    assert api.get("/api/v1/inventory/reservations/").status_code == 403
+
+
+def test_a_store_that_may_see_reservations_sees_them_in_every_store(
+    api, admin_api, make_user, make_role, kuwait, books, warehouses, downlight, showroom1
+):
+    main = warehouses["kw_main"]
+    opening(admin_api, kuwait, main, downlight, "10", "2")
+    reserve(kuwait, main, downlight, Decimal(4), reference="INV-1")
+    role = make_role("outdoor", "inventory.reservation.view")
+    api.force_authenticate(make_user((role, kuwait, showroom1)))
+    rows = api.get("/api/v1/inventory/reservations/").json()["results"]
+    assert [row["reference"] for row in rows] == ["INV-1"]

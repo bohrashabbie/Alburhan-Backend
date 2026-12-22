@@ -669,6 +669,7 @@ class CreditNoteSerializer(SalesDocumentSerializer):
 
 
 class DeliveryLineSerializer(serializers.ModelSerializer):
+    product = serializers.IntegerField(source="invoice_line.product_id", read_only=True)
     sku = serializers.CharField(source="invoice_line.product.sku", read_only=True)
     product_name = serializers.CharField(source="invoice_line.product.name", read_only=True)
     uom = serializers.CharField(source="invoice_line.product.uom.code", read_only=True)
@@ -685,6 +686,7 @@ class DeliveryLineSerializer(serializers.ModelSerializer):
     class Meta:
         model = DeliveryLine
         fields = [
+            "product",
             "id",
             "invoice_line",
             "sku",
