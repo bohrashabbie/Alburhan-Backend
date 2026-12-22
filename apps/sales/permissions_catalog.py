@@ -6,6 +6,7 @@ PERMISSIONS = [
     *crud("sales.invoice", "invoices"),
     PermissionDef("sales.invoice.post", "Post invoices"),
     PermissionDef("sales.invoice.cancel", "Cancel posted invoices"),
+    PermissionDef("sales.invoice.freeze", "Reserve stock for an invoice"),
     *crud("sales.delivery", "delivery notes"),
     PermissionDef("sales.delivery.post", "Post delivery notes (issue stock)"),
     PermissionDef("sales.delivery.schedule", "Schedule deliveries"),

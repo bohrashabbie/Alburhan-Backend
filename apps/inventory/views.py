@@ -445,6 +445,23 @@ class ReservationViewSet(
             _raise(exc)
         serializer.instance = reservation
 
+    def _unmark_source(self, reservation):
+        """The quotation or invoice no longer shows "stock held" once nothing is held for it."""
+        from apps.sales.models import Invoice, Quotation
+
+        model = {"sales.quotation": Quotation, "sales.invoice": Invoice}.get(
+            reservation.source_type
+        )
+        if (
+            model
+            and not Reservation.objects.filter(
+                source_type=reservation.source_type,
+                source_id=reservation.source_id,
+                status=Reservation.Status.ACTIVE,
+            ).exists()
+        ):
+            model.objects.filter(pk=reservation.source_id).update(frozen_warehouse=None)
+
     @action(detail=True, methods=["post"])
     def release(self, request, pk=None):
         reservation = self.get_object()
@@ -453,6 +470,7 @@ class ReservationViewSet(
         reservation.status = Reservation.Status.RELEASED
         reservation.updated_by = request.user
         reservation.save()
+        self._unmark_source(reservation)
         return Response(self.get_serializer(reservation).data)
 
 

@@ -45,12 +45,15 @@ from .services import (
     close_after_change,
     convert_quotation,
     customer_balance,
+    freeze_invoice,
     freeze_quotation,
     open_for_change,
     post_credit_note,
     post_delivery,
     post_invoice,
     post_receipt,
+    refreeze_quotation,
+    release_invoice_stock,
     release_quotation_stock,
     remove_invoice,
     send_quotation,
@@ -78,6 +81,58 @@ class BranchDocumentViewSet(CompanyScopedModelViewSet):
         return self.get_serializer(self.get_queryset().get(pk=pk)).data
 
 
+class ReserveOnSaveMixin:
+    """Quotations and invoices can reserve their stock in the same step as saving: send
+    `reserve_at` (a warehouse id; empty lets the stock go; left out changes nothing). The
+    document and its reservation are saved together or not at all."""
+
+    reserve_permission: str
+    reserve_stock = None
+    release_stock = None
+
+    def _reserve_at(self):
+        """(asked, warehouse)"""
+        if "reserve_at" not in self.request.data:
+            return False, None
+        value = self.request.data["reserve_at"]
+        if value in (None, ""):
+            return True, None
+        data = serializers.FreezeSerializer(data={"warehouse": value})
+        if not data.is_valid():
+            raise ValidationError({"reserve_at": "Choose the store to reserve from."})
+        return True, data.validated_data["warehouse"]
+
+    def _apply_reservation(self, document):
+        asked, warehouse = self._reserve_at()
+        held = document.frozen_warehouse_id
+        if not asked or (warehouse is None and held is None):
+            return
+        # Holding the changed quantities in the same store as before needs nothing extra.
+        moved = held != (warehouse.pk if warehouse else None)
+        if moved and not self.request.user.has_erp_permission(
+            self.reserve_permission, document.company_id, document.branch_id
+        ):
+            raise PermissionDenied("You do not have permission to reserve stock.")
+        try:
+            if warehouse is None:
+                type(self).release_stock(document, self.request.user)
+            else:
+                type(self).reserve_stock(document, warehouse, self.request.user)
+        except SalesError as exc:
+            raise ValidationError({"reserve_at": exc.message}) from exc
+        document.refresh_from_db()
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        super().perform_create(serializer)
+        self._apply_reservation(serializer.instance)
+
+    @transaction.atomic
+    def perform_update(self, serializer):
+        super().perform_update(serializer)
+        self._apply_reservation(serializer.instance)
+
+
 class DateRangeFilter(django_filters.FilterSet):
     date_from = django_filters.DateFilter(field_name="date", lookup_expr="gte")
     date_to = django_filters.DateFilter(field_name="date", lookup_expr="lte")
@@ -97,7 +152,7 @@ class QuotationFilter(DateRangeFilter):
         ]
 
 
-class QuotationViewSet(BranchDocumentViewSet):
+class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
     queryset = Quotation.objects.select_related(
         "customer", "branch", "salesperson", "created_by", "invoice", "project", "frozen_warehouse"
     ).prefetch_related(
@@ -111,6 +166,9 @@ class QuotationViewSet(BranchDocumentViewSet):
     )
     serializer_class = serializers.QuotationSerializer
     permission_resource = "sales.quotation"
+    reserve_permission = "sales.quotation.freeze"
+    reserve_stock = staticmethod(refreeze_quotation)
+    release_stock = staticmethod(release_quotation_stock)
     action_permissions = {
         "send": "sales.quotation.update",
         "convert": "sales.invoice.create",
@@ -382,9 +440,16 @@ class InvoiceFilter(DateRangeFilter):
         )
 
 
-class InvoiceViewSet(BranchDocumentViewSet):
+class InvoiceViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
     queryset = Invoice.objects.select_related(
-        "customer", "branch", "salesperson", "journal_entry", "warehouse", "project", "pos_sale"
+        "customer",
+        "branch",
+        "salesperson",
+        "journal_entry",
+        "warehouse",
+        "frozen_warehouse",
+        "project",
+        "pos_sale",
     ).prefetch_related(
         Prefetch(
             "lines",
@@ -402,9 +467,14 @@ class InvoiceViewSet(BranchDocumentViewSet):
     )
     serializer_class = serializers.InvoiceSerializer
     permission_resource = "sales.invoice"
+    reserve_permission = "sales.invoice.freeze"
+    reserve_stock = staticmethod(freeze_invoice)
+    release_stock = staticmethod(release_invoice_stock)
     action_permissions = {
         "post": "sales.invoice.post",
         "cancel": "sales.invoice.cancel",
+        "freeze": "sales.invoice.freeze",
+        "unfreeze": "sales.invoice.freeze",
         "everything": "sales.invoice.view",
         "amend": "sales.invoice.update",
         "arabic_names": "sales.invoice.view",
@@ -654,7 +724,38 @@ class InvoiceViewSet(BranchDocumentViewSet):
         # the whole company may actually delete one.
         if not is_company_admin(self.request.user, instance.company_id):
             raise PermissionDenied("Only an administrator can delete invoices.")
-        super().perform_destroy(instance)
+        with transaction.atomic():
+            release_invoice_stock(instance, self.request.user)
+            super().perform_destroy(instance)
+
+    def perform_update(self, serializer):
+        # A changed draft keeps its reservation, for the quantities it now has.
+        with transaction.atomic():
+            super().perform_update(serializer)
+            invoice = serializer.instance
+            if invoice.frozen_warehouse_id and "reserve_at" not in self.request.data:
+                self._hold(invoice, invoice.frozen_warehouse)
+                invoice.refresh_from_db()
+
+    def _hold(self, invoice, warehouse):
+        try:
+            freeze_invoice(invoice, warehouse, self.request.user)
+        except SalesError as exc:
+            _raise(exc)
+
+    @extend_schema(request=serializers.FreezeSerializer)
+    @action(detail=True, methods=["post"])
+    def freeze(self, request, pk=None):
+        """Reserve the invoice's undelivered goods in a store until they are delivered."""
+        data = serializers.FreezeSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        self._hold(self.get_object(), data.validated_data["warehouse"])
+        return Response(self._fresh(pk))
+
+    @action(detail=True, methods=["post"])
+    def unfreeze(self, request, pk=None):
+        release_invoice_stock(self.get_object(), request.user)
+        return Response(self._fresh(pk))
 
     @action(detail=True, methods=["post"])
     def post(self, request, pk=None):
@@ -712,7 +813,8 @@ class InvoiceViewSet(BranchDocumentViewSet):
                 serializer = self.get_serializer(invoice, data=data, partial=True)
                 serializer.is_valid(raise_exception=True)
                 serializer.save(updated_by=request.user)
-                close_after_change(invoice, state, request.user)
+                changed = close_after_change(invoice, state, request.user)
+                self._apply_reservation(changed)
         except SalesError as exc:
             _raise(exc)
         except ProtectedError:

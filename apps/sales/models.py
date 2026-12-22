@@ -202,6 +202,15 @@ class Invoice(SalesDocumentMixin, CompanyScopedModel):
         related_name="+",
         help_text=_("Where deliveries are taken from by default."),
     )
+    frozen_warehouse = models.ForeignKey(
+        "organization.Warehouse",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="+",
+        editable=False,
+        help_text=_("Where this invoice's undelivered goods are being held for the customer."),
+    )
     work_order = models.ForeignKey(
         "installation.WorkOrder",
         on_delete=models.PROTECT,

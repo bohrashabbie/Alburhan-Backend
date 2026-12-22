@@ -718,12 +718,15 @@ def test_proforma_quotation_and_frozen_stock(
     short = admin_api.post(f"{QT}{big['id']}/freeze/", {"warehouse": stocked.id}, format="json")
     assert short.status_code == 400 and reserved_quantity(stocked, downlight) == 0
 
-    # Turning it into an invoice lets go of the hold and makes it a real sale.
+    # Turning it into an invoice makes it a real sale.
     admin_api.post(f"{QT}{quote['id']}/freeze/", {"warehouse": stocked.id}, format="json")
     assert admin_api.post(f"{QT}{quote['id']}/convert/").status_code == 201
     after = admin_api.get(f"{QT}{quote['id']}/").json()
     assert after["frozen_warehouse"] is None and after["is_proforma"] is False
-    assert reserved_quantity(stocked, downlight) == 0
+    # What was held for the customer stays held, now for the invoice.
+    assert reserved_quantity(stocked, downlight) == 10
+    invoice = admin_api.get(f"{INV}{after['invoice']}/").json()
+    assert invoice["frozen_warehouse"] == stocked.id
 
 
 def test_paid_invoice_can_still_be_found_and_delivered(
@@ -1512,3 +1515,125 @@ def test_return_of_part_of_a_piece_is_money_only(
     posted = admin_api.post(f"{CN}{money_only.json()['id']}/post/")
     assert posted.status_code == 200, posted.json()
     assert posted.json()["total"] == "5.000"
+
+
+def test_invoice_reserves_stock_while_it_is_made(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    """Saved with `reserve_at`, an invoice holds its goods: others can't take them, its own
+    delivery can, and what is delivered, changed or deleted is no longer held."""
+    from apps.inventory.services import reserved_quantity
+
+    def held():
+        return reserved_quantity(stocked, downlight)
+
+    def make(quantity, **extra):
+        return admin_api.post(
+            INV,
+            invoice_payload(kuwait, showroom1, customer, [line(downlight, quantity, "5")], **extra),
+            format="json",
+        )
+
+    # More than there is: neither the invoice nor a reservation is left behind.
+    before = Invoice.objects.count()
+    refused = make("60", reserve_at=stocked.id)
+    assert refused.status_code == 400 and "reserve_at" in refused.json()["fields"]
+    assert Invoice.objects.count() == before and held() == 0
+
+    made = make("45", reserve_at=stocked.id)
+    assert made.status_code == 201, made.json()
+    mine = made.json()
+    assert mine["frozen_warehouse"] == stocked.id and held() == 45
+
+    # A changed draft holds what it now asks for.
+    changed = admin_api.patch(
+        f"{INV}{mine['id']}/", {"lines": [line(downlight, "40", "5")]}, format="json"
+    )
+    assert changed.status_code == 200, changed.json()
+    assert held() == 40
+    assert admin_api.post(f"{INV}{mine['id']}/post/").status_code == 200
+
+    def deliver(invoice, quantity):
+        note = admin_api.post(
+            DN,
+            {
+                "company": kuwait.id,
+                "date": DAY,
+                "invoice": invoice["id"],
+                "warehouse": stocked.id,
+                "lines": [{"invoice_line": invoice["lines"][0]["id"], "quantity": quantity}],
+            },
+            format="json",
+        )
+        assert note.status_code == 201, note.json()
+        return admin_api.post(f"{DN}{note.json()['id']}/post/")
+
+    # Another invoice may take the 10 that are free, not the 40 that are held.
+    other = post_invoice(admin_api, kuwait, showroom1, customer, [line(downlight, "20", "5")])
+    assert deliver(other, "20").status_code == 400
+
+    mine = admin_api.get(f"{INV}{mine['id']}/").json()
+    assert deliver(mine, "15").status_code == 200
+    assert held() == 25
+    # Editing the posted invoice keeps the rest held.
+    amended = admin_api.patch(f"{INV}{mine['id']}/amend/", {"notes": "Call first"}, format="json")
+    assert amended.status_code == 200, amended.json()
+    assert held() == 25 and amended.json()["frozen_warehouse"] == stocked.id
+    assert deliver(amended.json(), "25").status_code == 200
+    assert held() == 0
+    assert admin_api.get(f"{INV}{mine['id']}/").json()["frozen_warehouse"] is None
+
+    # A deleted draft lets its stock go; so does "release".
+    draft = make("5", reserve_at=stocked.id).json()
+    assert held() == 5
+    assert admin_api.delete(f"{INV}{draft['id']}/").status_code == 204
+    assert held() == 0
+    draft = make("5", reserve_at=stocked.id).json()
+    released = admin_api.post(f"{INV}{draft['id']}/unfreeze/").json()
+    assert released["frozen_warehouse"] is None and held() == 0
+
+
+def test_reserving_needs_its_own_permission(
+    api, kuwait, stocked, showroom1, customer, downlight, make_role, make_user
+):
+    from apps.inventory.services import reserved_quantity
+
+    codes = ["sales.invoice.view", "sales.invoice.create", "sales.quotation.view"]
+    codes.append("sales.quotation.create")
+    payload = invoice_payload(
+        kuwait, showroom1, customer, [line(downlight, "4", "5")], reserve_at=stocked.id
+    )
+    api.force_authenticate(make_user((make_role("shop", *codes), kuwait, None)))
+    assert api.post(INV, payload, format="json").status_code == 403
+    assert Invoice.objects.count() == 0 and reserved_quantity(stocked, downlight) == 0
+    assert api.post(INV, {**payload, "reserve_at": None}, format="json").status_code == 201
+
+    engineer = make_role("eng", *codes, "sales.invoice.freeze", "sales.quotation.freeze")
+    api.force_authenticate(make_user((engineer, kuwait, None)))
+    assert api.post(INV, payload, format="json").status_code == 201
+    assert api.post(QT, payload, format="json").status_code == 201
+    assert reserved_quantity(stocked, downlight) == 8
+
+
+def test_a_reserved_quotation_can_still_be_changed(
+    admin_api, kuwait, stocked, showroom1, customer, downlight
+):
+    from apps.inventory.services import reserved_quantity
+
+    payload = invoice_payload(kuwait, showroom1, customer, [line(downlight, "10", "5")])
+    quote = admin_api.post(QT, {**payload, "reserve_at": stocked.id}, format="json").json()
+    assert quote["frozen_warehouse"] == stocked.id and reserved_quantity(stocked, downlight) == 10
+    url = f"{QT}{quote['id']}/"
+
+    def change(quantity, **extra):
+        return admin_api.patch(
+            url, {"lines": [line(downlight, quantity, "5")], **extra}, format="json"
+        )
+
+    assert change("12").status_code == 400  # without saying what happens to the reservation
+    assert change("12", reserve_at=stocked.id).status_code == 200
+    assert reserved_quantity(stocked, downlight) == 12
+    assert change("90", reserve_at=stocked.id).status_code == 400
+    assert reserved_quantity(stocked, downlight) == 12  # refused: everything is as it was
+    assert change("90", reserve_at=None).status_code == 200
+    assert reserved_quantity(stocked, downlight) == 0

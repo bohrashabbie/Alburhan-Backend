@@ -1,6 +1,7 @@
 """Posting rules for showroom sales. Every write runs inside a transaction and either fully
 succeeds (stock, books, statuses) or leaves nothing behind."""
 
+import contextlib
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -135,6 +136,7 @@ def convert_quotation(quotation: Quotation, user=None) -> Invoice:
         raise SalesError("An invoice already exists for this quotation.")
     if quotation.is_proforma:
         quotation.is_proforma = False  # it becomes a real sale from here on
+    held_at = quotation.frozen_warehouse
     release_quotation_stock(quotation, user)
     lines = list(quotation.lines.all())
     if not lines:
@@ -187,6 +189,11 @@ def convert_quotation(quotation: Quotation, user=None) -> Invoice:
     quotation.status = Quotation.Status.ACCEPTED
     quotation.updated_by = user
     quotation.save()
+    if held_at is not None:
+        # What was reserved for the customer stays reserved, now for the invoice. If the store no
+        # longer has it, the invoice is still made, without a reservation.
+        with contextlib.suppress(SalesError):
+            invoice = freeze_invoice(invoice, held_at, user)
     return invoice
 
 
@@ -256,6 +263,7 @@ def post_invoice(invoice: Invoice, user=None, allow_zero: bool = False) -> Invoi
             or _settings(invoice.company).default_payment_terms_days
         )
         invoice.due_date = invoice.date + timedelta(days=terms)
+    _invoice_holds(invoice).update(reference=invoice.number)
     if invoice.total == 0:
         # Nothing owed and nothing earned: no journal entry, and nothing left to pay.
         invoice.status = Invoice.Status.PAID
@@ -338,6 +346,7 @@ def cancel_invoice(invoice: Invoice, on_date: date, user=None) -> Invoice:
     invoice.cancelled_at = timezone.now()
     invoice.updated_by = user
     invoice.save()
+    release_invoice_stock(invoice, user)
     Quotation.objects.filter(invoice=invoice).update(status=Quotation.Status.ACCEPTED, invoice=None)
     return invoice
 
@@ -379,8 +388,16 @@ def post_delivery(delivery: DeliveryNote, user=None, negative_ok=frozenset()) ->
             )
         product = invoice_line.product
         if product.product_type == Product.ProductType.STOCK:
-            free = available_quantity(delivery.warehouse, product) - reserved_quantity(
-                delivery.warehouse, product
+            # Stock reserved for this invoice is its own to take; other reservations are not.
+            own_hold = (
+                _invoice_holds(invoice)
+                .filter(warehouse=delivery.warehouse, product=product)
+                .aggregate(total=Sum("quantity", default=ZERO))["total"]
+            )
+            free = (
+                available_quantity(delivery.warehouse, product)
+                - reserved_quantity(delivery.warehouse, product)
+                + own_hold
             )
             if line.quantity > free and product.pk not in negative_ok:
                 raise SalesError(
@@ -407,6 +424,7 @@ def post_delivery(delivery: DeliveryNote, user=None, negative_ok=frozenset()) ->
             cost_total += -stock_move.value
         invoice_line.delivered_quantity += line.quantity
         invoice_line.save(update_fields=["delivered_quantity"])
+    _settle_invoice_holds(invoice, user)
 
     if cost_total > 0:
         if accounts.cost_of_sales is None or accounts.inventory is None:
@@ -946,6 +964,7 @@ def open_for_change(invoice: Invoice, user=None) -> dict:
         ln.delivered_quantity >= ln.quantity for ln in stock_lines
     )
     taken = _take_back_deliveries(invoice, user, f"Invoice {invoice.number} changed")
+    invoice.lines.update(delivered_quantity=ZERO)  # counted again as the goods leave again
     if invoice.journal_entry_id:
         try:
             reverse_entry(
@@ -958,7 +977,9 @@ def open_for_change(invoice: Invoice, user=None) -> dict:
         "delivered_all": delivered_all,
         "posted_at": invoice.posted_at,
         "customer": invoice.customer_id,
+        "held_at": invoice.frozen_warehouse,
     }
+    release_invoice_stock(invoice, user)
     invoice.journal_entry = None
     invoice.status = Invoice.Status.DRAFT
     invoice.save(update_fields=["journal_entry", "status"])
@@ -1061,6 +1082,8 @@ def close_after_change(invoice: Invoice, state: dict, user=None) -> Invoice:
             sale.staff_note = invoice.staff_note
         sale.updated_by = user
         sale.save()
+    if state["held_at"] is not None and _undelivered(invoice):
+        invoice = freeze_invoice(invoice, state["held_at"], user)
     return invoice
 
 
@@ -1071,6 +1094,7 @@ def remove_invoice(invoice: Invoice, on_date: date, user=None) -> Invoice:
     is not removed this way (a till sale is voided, which also gives the money back)."""
     invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
     if invoice.status == Invoice.Status.DRAFT:
+        release_invoice_stock(invoice, user)
         invoice.delete()
         return invoice
     _amendable(invoice)
@@ -1375,6 +1399,13 @@ def freeze_quotation(quotation: Quotation, warehouse, user=None) -> Quotation:
 
 
 @transaction.atomic
+def refreeze_quotation(quotation: Quotation, warehouse, user=None) -> Quotation:
+    """Reserve the quotation's stock as it is now, in place of what was reserved before."""
+    release_quotation_stock(quotation, user)
+    return freeze_quotation(quotation, warehouse, user)
+
+
+@transaction.atomic
 def release_quotation_stock(quotation: Quotation, user=None) -> int:
     """Let go of the stock held for a quotation. Returns how many reservations were released."""
     from apps.inventory.models import Reservation
@@ -1386,3 +1417,97 @@ def release_quotation_stock(quotation: Quotation, user=None) -> int:
         quotation.frozen_warehouse = None
         quotation.save(update_fields=["frozen_warehouse", "updated_at"])
     return released
+
+
+# --- Stock reserved for an invoice ----------------------------------------------------------------
+
+
+def _invoice_holds(invoice: Invoice):
+    """The live reservations of an invoice."""
+    from apps.inventory.models import Reservation
+
+    return Reservation.objects.filter(
+        source_type="sales.invoice", source_id=invoice.pk, status=Reservation.Status.ACTIVE
+    )
+
+
+def _undelivered(invoice: Invoice) -> dict:
+    """{product: quantity} of the invoice's goods that have not left a store yet."""
+    needed: dict = {}
+    for line in invoice.lines.select_related("product", "product__uom"):
+        left = line.quantity - line.delivered_quantity - line.returned_quantity
+        if line.product.product_type == Product.ProductType.STOCK and left > 0:
+            needed[line.product] = needed.get(line.product, ZERO) + left
+    return needed
+
+
+@transaction.atomic
+def freeze_invoice(invoice: Invoice, warehouse, user=None) -> Invoice:
+    """Reserve the invoice's undelivered goods in one store, or nothing at all. What was
+    reserved for it before is let go first, so this also moves or refreshes a reservation."""
+    from apps.inventory.services import reserve
+
+    invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
+    if invoice.status not in (
+        Invoice.Status.DRAFT,
+        Invoice.Status.POSTED,
+        Invoice.Status.PARTIALLY_PAID,
+        Invoice.Status.PAID,
+    ):
+        raise SalesError("Stock can't be reserved for this invoice.")
+    if warehouse.company_id != invoice.company_id:
+        raise SalesError("Choose a warehouse of the same company.", "reserve_at")
+    needed = _undelivered(invoice)
+    if not needed:
+        raise SalesError("This invoice has no goods left to reserve.", "reserve_at")
+    release_invoice_stock(invoice, user)
+    try:
+        for product, quantity in needed.items():
+            reserve(
+                invoice.company,
+                warehouse,
+                product,
+                quantity,
+                reference=invoice.number or f"Draft invoice #{invoice.pk}",
+                source=invoice,
+                user=user,
+            )
+    except StockError as exc:
+        raise SalesError(exc.message, "reserve_at") from exc
+    invoice.frozen_warehouse = warehouse
+    invoice.updated_by = user
+    invoice.save(update_fields=["frozen_warehouse", "updated_by", "updated_at"])
+    return invoice
+
+
+@transaction.atomic
+def release_invoice_stock(invoice: Invoice, user=None) -> int:
+    """Let go of the stock reserved for an invoice. Returns how many reservations were released."""
+    from apps.inventory.models import Reservation
+
+    released = _invoice_holds(invoice).update(status=Reservation.Status.RELEASED, updated_by=user)
+    if invoice.frozen_warehouse_id:
+        invoice.frozen_warehouse = None
+        invoice.save(update_fields=["frozen_warehouse", "updated_at"])
+    return released
+
+
+def _settle_invoice_holds(invoice: Invoice, user=None) -> None:
+    """After a delivery: keep reserved only what is still to be delivered, whichever store the
+    goods left from."""
+    from apps.inventory.models import Reservation
+
+    left = {product.pk: quantity for product, quantity in _undelivered(invoice).items()}
+    for hold in _invoice_holds(invoice).select_for_update():
+        keep = min(hold.quantity, left.get(hold.product_id, ZERO))
+        if keep <= 0:
+            hold.status = Reservation.Status.FULFILLED
+        elif keep == hold.quantity:
+            continue
+        else:
+            hold.quantity = keep
+        hold.updated_by = user
+        hold.save()
+    if invoice.frozen_warehouse_id and not _invoice_holds(invoice).exists():
+        invoice.frozen_warehouse = None
+        invoice.save(update_fields=["frozen_warehouse", "updated_at"])

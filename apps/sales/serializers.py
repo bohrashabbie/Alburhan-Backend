@@ -436,7 +436,13 @@ class QuotationSerializer(SalesDocumentSerializer):
             raise serializers.ValidationError(
                 "A quotation that is invoiced or cancelled can't be changed."
             )
-        if doc and doc.frozen_warehouse_id and "lines" in self.initial_data:
+        # Sent with `reserve_at`, the reservation is made again for the changed lines.
+        if (
+            doc
+            and doc.frozen_warehouse_id
+            and "lines" in self.initial_data
+            and "reserve_at" not in self.initial_data
+        ):
             raise serializers.ValidationError(
                 "Stock is held for this quotation. Release the stock, then change it."
             )
@@ -500,6 +506,9 @@ class InvoiceSerializer(SalesDocumentSerializer):
     journal_number = serializers.CharField(
         source="journal_entry.number", read_only=True, default=None
     )
+    frozen_warehouse_name = serializers.CharField(
+        source="frozen_warehouse.name", read_only=True, default=None
+    )
     # The delivery charge. It is kept as a line of the "Shipping" product, as the till does.
     shipping = serializers.DecimalField(
         max_digits=18, decimal_places=3, required=False, min_value=ZERO, write_only=True
@@ -515,6 +524,8 @@ class InvoiceSerializer(SalesDocumentSerializer):
             "staff_note",
             "due_date",
             "warehouse",
+            "frozen_warehouse",
+            "frozen_warehouse_name",
             "work_order",
             "amount_paid",
             "amount_credited",
@@ -530,6 +541,7 @@ class InvoiceSerializer(SalesDocumentSerializer):
         ]
         read_only_fields = HEADER_READ_ONLY + [
             "order_discount",
+            "frozen_warehouse",
             "amount_paid",
             "amount_credited",
             "journal_entry",
