@@ -49,4 +49,8 @@ class ErpPermission(BasePermission):
         if code is None:
             return False
         # Holding it in at least one company; row-level company scope is applied by the viewset.
-        return user.has_erp_permission(code)
+        if not user.has_erp_permission(code):
+            return False
+        from apps.access.outdoor import names_hidden_warehouse
+
+        return not names_hidden_warehouse(request)

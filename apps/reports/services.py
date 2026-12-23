@@ -1264,7 +1264,7 @@ def trade_calendar(
     }
 
 
-def warehouse_stock(company: Company) -> dict:
+def warehouse_stock(company: Company, hidden=()) -> dict:
     """How much stock each warehouse holds: pieces, products and value at average cost."""
     from apps.inventory.models import StockBalance
 
@@ -1279,6 +1279,7 @@ def warehouse_stock(company: Company) -> dict:
     for row in (
         StockBalance.objects.filter(company=company, quantity__gt=0)
         .exclude(status="in_transit")
+        .exclude(warehouse__in=hidden)
         .values("warehouse_id", "warehouse__name", "product_id")
         .annotate(quantity=Sum("quantity"))
     ):

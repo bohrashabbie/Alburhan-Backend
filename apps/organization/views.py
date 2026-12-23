@@ -73,10 +73,13 @@ class WarehouseViewSet(CompanyScopedModelViewSet):
         # Every store in the country can see the country's warehouses to pick from (a projects
         # office reserves from the Main Warehouse); changing a warehouse stays per branch.
         if self.action in ("list", "retrieve") and not self.request.user.is_superuser:
+            from apps.access.outdoor import hidden_warehouses
             from apps.access.services import companies_with
 
             companies = companies_with(self.request.user, "organization.warehouse.view")
-            return self.queryset.filter(company__in=companies)
+            return self.queryset.filter(company__in=companies).exclude(
+                pk__in=hidden_warehouses(self.request.user)
+            )
         return super().get_queryset()
 
 

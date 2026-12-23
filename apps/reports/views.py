@@ -10,6 +10,7 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.access.outdoor import hidden_warehouses
 from apps.core.permissions import ErpPermission
 from apps.organization.models import Company
 from apps.sales.models import Invoice
@@ -324,7 +325,10 @@ class WarehouseStockView(ReportView):
     @extend_schema(parameters=[COMPANY])
     def get(self, request):
         return Response(
-            warehouse_stock(_company_for(request, "inventory.report.view", any_branch=True))
+            warehouse_stock(
+                _company_for(request, "inventory.report.view", any_branch=True),
+                hidden_warehouses(request.user),
+            )
         )
 
 

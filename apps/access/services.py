@@ -92,7 +92,13 @@ def companies_with(user, code: str) -> set[int]:
 
 
 def clear_cache(user) -> None:
-    for attr in ("_erp_grants", "_allowed_company_ids", "_allowed_branch_ids"):
+    for attr in (
+        "_erp_grants",
+        "_allowed_company_ids",
+        "_allowed_branch_ids",
+        "_hidden_branches",
+        "_hidden_warehouses",
+    ):
         if hasattr(user, attr):
             delattr(user, attr)
 

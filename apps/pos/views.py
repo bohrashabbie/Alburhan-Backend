@@ -10,6 +10,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
+from apps.access.outdoor import hidden_warehouses
 from apps.catalog.models import Product
 from apps.core.viewsets import CompanyScopedModelViewSet, CompanyScopedViewSetMixin
 
@@ -153,7 +154,7 @@ class RegisterViewSet(CompanyScopedModelViewSet):
         product = get_object_or_404(
             Product.objects.all(), pk=request.query_params.get("product") or 0
         )
-        return Response(stock_by_store(register, product))
+        return Response(stock_by_store(register, product, hidden_warehouses(request.user)))
 
     @action(detail=True, methods=["get"], url_path="stores")
     def stores(self, request, pk=None):
@@ -165,7 +166,7 @@ class RegisterViewSet(CompanyScopedModelViewSet):
             for part in (request.query_params.get("products") or "").split(",")
             if part.strip().isdigit()
         ][:200]
-        rows = stock_by_store_many(register, ids)
+        rows = stock_by_store_many(register, ids, hidden_warehouses(request.user))
         return Response({str(product): stores for product, stores in rows.items()})
 
     @action(detail=True, methods=["get"])

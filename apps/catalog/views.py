@@ -92,11 +92,14 @@ class ProductViewSet(AuditedModelViewSet):
 
     def _balances(self, company):
         """Sellable stock in the company's stores (one store with ?warehouse=)."""
+        from apps.access.outdoor import hidden_warehouses
         from apps.inventory.models import StockBalance
 
         balances = StockBalance.objects.filter(company=company, status="available").exclude(
             warehouse__warehouse_type="transit"
         )
+        if hidden := hidden_warehouses(self.request.user):
+            balances = balances.exclude(warehouse__in=hidden)
         store = self.request.query_params.get("warehouse") or ""
         return balances.filter(warehouse_id=store) if store.isdigit() else balances
 
@@ -174,6 +177,7 @@ class ProductViewSet(AuditedModelViewSet):
     def export(self, request):
         """The product list as a sheet for Excel: every product that matches the filters, with
         its price and the quantity in each store. Needs ?company=."""
+        from apps.access.outdoor import hidden_warehouses
         from apps.organization.models import Warehouse
 
         company = self._stock_company()
@@ -184,6 +188,7 @@ class ProductViewSet(AuditedModelViewSet):
         stores = list(
             Warehouse.objects.filter(company=company, is_active=True)
             .exclude(warehouse_type="transit")
+            .exclude(pk__in=hidden_warehouses(request.user))
             .order_by("name")
             .values_list("name", flat=True)
         )

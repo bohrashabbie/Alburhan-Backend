@@ -365,18 +365,21 @@ def _line_sources(company, register, product, quantity, line) -> list[tuple[Ware
     return list(merged.values())
 
 
-def stock_by_store(register: Register, product: Product) -> list[dict]:
+def stock_by_store(register: Register, product: Product, hidden=()) -> list[dict]:
     """Free stock of one product in every active store of the company, the till's own first,
     for taking a large order from several stores."""
-    return stock_by_store_many(register, [product.pk])[product.pk]
+    return stock_by_store_many(register, [product.pk], hidden)[product.pk]
 
 
-def stock_by_store_many(register: Register, product_ids: list[int]) -> dict[int, list[dict]]:
+def stock_by_store_many(
+    register: Register, product_ids: list[int], hidden=()
+) -> dict[int, list[dict]]:
     """Free stock of each product in every active store of the company, the till's own first:
     what the cashier chooses from when finalising a sale."""
     warehouses = list(
         Warehouse.objects.filter(company=register.company_id, is_active=True)
         .exclude(warehouse_type=Warehouse.WarehouseType.TRANSIT)
+        .exclude(pk__in=hidden)
         .select_related("branch")
     )
     ids = [w.pk for w in warehouses]

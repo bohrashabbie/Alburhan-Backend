@@ -656,9 +656,9 @@ def stock_levels(company, warehouse_ids=None, product_filter: Q | None = None) -
     return result
 
 
-def free_stock(company, product_ids) -> dict[int, list[dict]]:
+def free_stock(company, product_ids, hidden=()) -> dict[int, list[dict]]:
     """What can still be given of each stock product, store by store: on hand less reserved.
-    Stores that have none are left out."""
+    Stores that have none are left out, and so are the `hidden` ones."""
     stores: dict[int, dict[int, dict]] = {}
     held = {
         (row["product_id"], row["warehouse_id"]): row["total"]
@@ -670,9 +670,9 @@ def free_stock(company, product_ids) -> dict[int, list[dict]]:
     }
     names = {
         warehouse.pk: warehouse
-        for warehouse in Warehouse.objects.filter(company=company, is_active=True).exclude(
-            warehouse_type=Warehouse.WarehouseType.TRANSIT
-        )
+        for warehouse in Warehouse.objects.filter(company=company, is_active=True)
+        .exclude(warehouse_type=Warehouse.WarehouseType.TRANSIT)
+        .exclude(pk__in=hidden)
     }
     on_hand = {
         (row["product_id"], row["warehouse_id"]): row["quantity"]

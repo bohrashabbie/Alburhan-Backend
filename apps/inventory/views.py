@@ -11,6 +11,8 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.access.models import UserRole
+from apps.access.outdoor import hidden_branches, hidden_warehouses
 from apps.access.services import companies_with
 from apps.core.permissions import ErpPermission
 from apps.core.viewsets import CompanyScopedModelViewSet, CompanyScopedViewSetMixin
@@ -177,6 +179,12 @@ class TransferViewSet(CompanyScopedModelViewSet):
     filterset_fields = ["company", "from_warehouse", "to_warehouse", "status"]
     search_fields = ["number", "note", "lines__product__sku"]
     distinct_scope = True
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if hidden := hidden_warehouses(self.request.user):
+            queryset = queryset.exclude(Q(from_warehouse__in=hidden) | Q(to_warehouse__in=hidden))
+        return queryset
 
     def target_branch(self, data, instance=None):
         warehouse = data.get("from_warehouse", getattr(instance, "from_warehouse", None))
@@ -455,9 +463,15 @@ class ReservationViewSet(
         # whoever may see reservations sees them wherever the goods are.
         if self.action not in ("list", "retrieve") or self.request.user.is_superuser:
             return super().get_queryset()
-        return self.queryset.filter(
+        rows = self.queryset.filter(
             company__in=companies_with(self.request.user, "inventory.reservation.view")
         )
+        # Another engineer's store, and what another engineer reserved for their customers.
+        if others := hidden_branches(self.request.user):
+            rows = rows.exclude(warehouse__branch__in=others).exclude(
+                created_by__in=UserRole.objects.filter(branch__in=others).values("user")
+            )
+        return rows
 
     def list(self, request, *args, **kwargs):
         """Each reservation also says which customer it is for."""
@@ -568,7 +582,7 @@ class AvailableView(APIView):
         goods = Product.objects.filter(pk__in=ids, product_type="stock").values_list(
             "pk", "uom__code"
         )
-        found = free_stock(company, ids)
+        found = free_stock(company, ids, hidden_warehouses(request.user))
         sees_reserved = _sees_reserved(request.user, company)
         return Response(
             {
@@ -684,7 +698,7 @@ class ItemOverviewView(APIView):
         if product is None:
             raise NotFound("Product not found.")
         warehouses = _warehouse_ids(request, company, "inventory.stock.view")
-        card = item_overview(company, product, warehouses)
+        card = item_overview(company, product, warehouses, hidden_warehouses(request.user))
         if not _sees_reserved(request.user, company):
             for row in [card["totals"], *card["warehouses"]]:
                 row["reserved"] = None

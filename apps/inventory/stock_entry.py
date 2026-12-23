@@ -135,7 +135,11 @@ def add_stock(
         if entry.get("unit_cost") is not None and entry["unit_cost"] < 0:
             raise StockError("A cost can't be negative.", "entries")
         if product.product_type == Product.ProductType.SERVICE:
-            raise StockError(f"{product.sku} is a service and holds no stock.", "entries")
+            raise StockError(
+                f"{product.sku} is saved as a Service, so it holds no stock. Open the product, "
+                "change its Type to Stock item and save, then add the stock.",
+                "entries",
+            )
         by_store[store.pk].append(entry)
 
     equity: dict[int, Account | None] = {}

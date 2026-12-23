@@ -29,7 +29,7 @@ def _qty(value) -> str:
     return f"{value.normalize():f}" if value else "0"
 
 
-def item_overview(company, product: Product, warehouse_ids=None) -> dict:
+def item_overview(company, product: Product, warehouse_ids=None, hidden=()) -> dict:
     """`warehouse_ids` limits the per-warehouse rows to what the viewer may see (None = all)."""
     from apps.purchasing.models import PurchaseOrder, PurchaseOrderLine
 
@@ -106,6 +106,7 @@ def item_overview(company, product: Product, warehouse_ids=None) -> dict:
             transfer__company=company,
             transfer__status__in=[StockTransfer.Status.IN_TRANSIT, StockTransfer.Status.PARTIAL],
         )
+        .exclude(Q(transfer__from_warehouse__in=hidden) | Q(transfer__to_warehouse__in=hidden))
         .select_related("transfer", "transfer__from_warehouse", "transfer__to_warehouse")
         .order_by("transfer__date", "transfer__id")
     )
