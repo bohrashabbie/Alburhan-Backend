@@ -1637,3 +1637,32 @@ def test_a_reserved_quotation_can_still_be_changed(
     assert reserved_quantity(stocked, downlight) == 12  # refused: everything is as it was
     assert change("90", reserve_at=None).status_code == 200
     assert reserved_quantity(stocked, downlight) == 0
+
+
+def test_deleting_a_draft_quotation_lets_its_stock_go(
+    api, admin_api, kuwait, stocked, showroom1, showroom2, customer, downlight, make_role, make_user
+):
+    from apps.inventory.services import reserved_quantity
+
+    def held_quote():
+        body = invoice_payload(kuwait, showroom1, customer, [line(downlight, "10", "5")])
+        quote = admin_api.post(QT, body, format="json").json()
+        held = admin_api.post(
+            f"{QT}{quote['id']}/freeze/", {"warehouse": stocked.id}, format="json"
+        )
+        assert held.status_code == 200, held.json()
+        return quote["id"]
+
+    first, second = held_quote(), held_quote()
+    assert admin_api.post(f"{QT}{second}/send/").status_code == 200
+    assert reserved_quantity(stocked, downlight) == 20
+
+    role = make_role("eng", "sales.quotation.view", "sales.quotation.delete")
+    api.force_authenticate(make_user((role, kuwait, showroom2)))
+    assert api.delete(f"{QT}{first}/").status_code == 404  # another store's quotation
+    api.force_authenticate(make_user((role, kuwait, showroom1)))
+    assert api.delete(f"{QT}{first}/").status_code == 204
+    assert reserved_quantity(stocked, downlight) == 10
+    # One that was sent can't be deleted, and keeps its stock.
+    assert api.delete(f"{QT}{second}/").status_code == 400
+    assert reserved_quantity(stocked, downlight) == 10

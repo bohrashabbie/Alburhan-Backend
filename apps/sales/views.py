@@ -190,6 +190,12 @@ class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
     ]
     ordering_fields = ["date", "number", "total", "created_at"]
 
+    def perform_destroy(self, instance):
+        """The stock held for a draft is let go with it."""
+        with transaction.atomic():
+            release_quotation_stock(instance, self.request.user)
+            super().perform_destroy(instance)
+
     @action(detail=False, methods=["get"], url_path="dummy")
     def dummy(self, request):
         """The Dummy Invoice list as the previous system showed it: dummy bills made here and
