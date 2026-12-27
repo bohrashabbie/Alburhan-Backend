@@ -403,7 +403,8 @@ def post_delivery(delivery: DeliveryNote, user=None, negative_ok=frozenset()) ->
             )
             if line.quantity > free and product.pk not in negative_ok:
                 raise SalesError(
-                    f"Only {_qty(max(free, ZERO))} {product.sku} free in {delivery.warehouse.name}.",
+                    f"Only {_qty(max(free, ZERO))} {product.sku} free in {delivery.warehouse.name}."
+                    + _held_elsewhere(invoice, delivery.warehouse, product, user),
                     "lines",
                 )
             try:
@@ -1454,6 +1455,19 @@ def _invoice_holds(invoice: Invoice):
     return Reservation.objects.filter(
         source_type="sales.invoice", source_id=invoice.pk, status=Reservation.Status.ACTIVE
     )
+
+
+def _held_elsewhere(invoice: Invoice, warehouse, product, user) -> str:
+    """Where this invoice's goods do wait, when the note was made for another store."""
+    from apps.access.outdoor import hidden_warehouses
+
+    holds = _invoice_holds(invoice).filter(product=product).exclude(warehouse=warehouse)
+    if user is not None:
+        holds = holds.exclude(warehouse__in=hidden_warehouses(user))
+    names = sorted(set(holds.values_list("warehouse__name", flat=True)))
+    if not names:
+        return ""
+    return f" It is reserved for this invoice in {' and '.join(names)}: choose that warehouse."
 
 
 def _undelivered(invoice: Invoice, warehouse=None, delivering=None) -> dict:

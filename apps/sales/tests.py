@@ -1895,6 +1895,9 @@ def test_one_line_can_come_from_two_stores(
         )
         return admin_api.post(f"{DN}{note.json()['id']}/post/")
 
+    # From the wrong store: the message names the one the goods wait in.
+    wrong = deliver(second, "50")
+    assert wrong.status_code == 400 and f"in {stocked.name}: choose that" in str(wrong.json())
     assert deliver(second, "10").status_code == 200
     assert held() == (50, 6)
     assert deliver(stocked, "50").status_code == 200
