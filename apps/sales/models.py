@@ -6,6 +6,8 @@ Amounts are kept in the document currency with the company-currency rate frozen 
 """
 
 from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
 
 from django.conf import settings
 from django.db import models
@@ -15,6 +17,18 @@ from apps.core.fields import MoneyField, QuantityField, RateField
 from apps.core.models import AuditedModel, CompanyScopedModel
 
 ZERO = Decimal("0")
+
+
+def quotation_photo_path(instance, filename):
+    """A fresh name per upload, in the quotation's own folder."""
+    return f"quotation-photos/{instance.quotation_id}/{uuid4().hex[:10]}{Path(filename).suffix.lower()}"
+
+
+def line_store():
+    """The store one line's goods are to come from, when it isn't the document's own."""
+    return models.ForeignKey(
+        "organization.Warehouse", on_delete=models.PROTECT, null=True, blank=True, related_name="+"
+    )
 
 
 class SalesSettings(AuditedModel):
@@ -177,9 +191,28 @@ class Quotation(SalesDocumentMixin, CompanyScopedModel):
 
 class QuotationLine(SalesLineMixin):
     quotation = models.ForeignKey(Quotation, on_delete=models.CASCADE, related_name="lines")
+    warehouse = line_store()
 
     def __str__(self):
         return f"{self.product_id} × {self.quantity}"
+
+
+class QuotationPhoto(models.Model):
+    """A picture kept with a quotation for the staff's own reference (the site, a sample). It is
+    never printed or sent and changes nothing on the quotation."""
+
+    quotation = models.ForeignKey(Quotation, on_delete=models.CASCADE, related_name="photos")
+    image = models.ImageField(upload_to=quotation_photo_path)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["id"]
+
+    def __str__(self):
+        return f"Photo {self.pk} of quotation {self.quotation_id}"
 
 
 class Invoice(SalesDocumentMixin, CompanyScopedModel):
@@ -265,6 +298,7 @@ class Invoice(SalesDocumentMixin, CompanyScopedModel):
 
 class InvoiceLine(SalesLineMixin):
     invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name="lines")
+    warehouse = line_store()
     # The line's own discount when the invoice also has a discount on the whole of it
     # (`discount_percent` then holds both together).
     own_discount_percent = models.DecimalField(

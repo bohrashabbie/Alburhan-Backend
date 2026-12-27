@@ -138,7 +138,7 @@ def convert_quotation(quotation: Quotation, user=None) -> Invoice:
         quotation.is_proforma = False  # it becomes a real sale from here on
     held_at = quotation.frozen_warehouse
     release_quotation_stock(quotation, user)
-    lines = list(quotation.lines.all())
+    lines = list(quotation.lines.select_related("warehouse"))
     if not lines:
         raise SalesError("Add at least one line before invoicing.", "lines")
     if not quotation.number:
@@ -181,6 +181,7 @@ def convert_quotation(quotation: Quotation, user=None) -> Invoice:
                 total_amount=line.total_amount,
                 sequence=line.sequence,
                 boq_line=line.boq_line,
+                warehouse=line.warehouse,
             )
             for line in lines
         ]
@@ -1355,9 +1356,17 @@ def customer_balance(customer) -> dict:
 # --- Frozen stock: holding a quotation's goods for the customer ---------------------------------
 
 
+def _main_store(needed: dict, warehouse):
+    """The store shown as the one holding the goods: the chosen one, unless every line named
+    another."""
+    stores = [store for store, _ in needed]
+    return warehouse if warehouse in stores else stores[0]
+
+
 @transaction.atomic
 def freeze_quotation(quotation: Quotation, warehouse, user=None) -> Quotation:
-    """Reserve every stock line of the quotation in one warehouse, or nothing at all."""
+    """Reserve every stock line of the quotation, or nothing at all: each in the store chosen on
+    the line, the others in `warehouse`."""
     from apps.inventory.services import reserve
 
     quotation = Quotation.objects.select_for_update().get(pk=quotation.pk)
@@ -1372,18 +1381,19 @@ def freeze_quotation(quotation: Quotation, warehouse, user=None) -> Quotation:
     if warehouse.company_id != quotation.company_id:
         raise SalesError("Choose a warehouse of the same company.", "warehouse")
     needed: dict = {}
-    for line in quotation.lines.select_related("product"):
+    for line in quotation.lines.select_related("product", "warehouse"):
         if line.product.product_type == "stock":
-            needed[line.product] = needed.get(line.product, Decimal("0")) + line.quantity
+            key = (line.warehouse or warehouse, line.product)
+            needed[key] = needed.get(key, Decimal("0")) + line.quantity
     if not needed:
         raise SalesError("This quotation has no stock items to hold.")
     if not quotation.number:
         quotation.number = next_document_number(quotation.company, "QT", quotation.date)
     try:
-        for product, quantity in needed.items():
+        for (store, product), quantity in needed.items():
             reserve(
                 quotation.company,
-                warehouse,
+                store,
                 product,
                 quantity,
                 reference=quotation.number,
@@ -1392,7 +1402,7 @@ def freeze_quotation(quotation: Quotation, warehouse, user=None) -> Quotation:
             )
     except StockError as exc:
         raise SalesError(exc.message, "warehouse") from exc
-    quotation.frozen_warehouse = warehouse
+    quotation.frozen_warehouse = _main_store(needed, warehouse)
     quotation.updated_by = user
     quotation.save()
     return quotation
@@ -1431,20 +1441,23 @@ def _invoice_holds(invoice: Invoice):
     )
 
 
-def _undelivered(invoice: Invoice) -> dict:
-    """{product: quantity} of the invoice's goods that have not left a store yet."""
+def _undelivered(invoice: Invoice, warehouse=None) -> dict:
+    """{(store, product): quantity} of the invoice's goods that have not left a store yet. The
+    store is the one chosen on the line, or else `warehouse`."""
     needed: dict = {}
-    for line in invoice.lines.select_related("product", "product__uom"):
+    for line in invoice.lines.select_related("product", "product__uom", "warehouse"):
         left = line.quantity - line.delivered_quantity - line.returned_quantity
         if line.product.product_type == Product.ProductType.STOCK and left > 0:
-            needed[line.product] = needed.get(line.product, ZERO) + left
+            key = (line.warehouse or warehouse, line.product)
+            needed[key] = needed.get(key, ZERO) + left
     return needed
 
 
 @transaction.atomic
 def freeze_invoice(invoice: Invoice, warehouse, user=None) -> Invoice:
-    """Reserve the invoice's undelivered goods in one store, or nothing at all. What was
-    reserved for it before is let go first, so this also moves or refreshes a reservation."""
+    """Reserve the invoice's undelivered goods, or nothing at all: each line in the store chosen
+    on it, the others in `warehouse`. What was reserved for it before is let go first, so this
+    also moves or refreshes a reservation."""
     from apps.inventory.services import reserve
 
     invoice = Invoice.objects.select_for_update().get(pk=invoice.pk)
@@ -1457,15 +1470,15 @@ def freeze_invoice(invoice: Invoice, warehouse, user=None) -> Invoice:
         raise SalesError("Stock can't be reserved for this invoice.")
     if warehouse.company_id != invoice.company_id:
         raise SalesError("Choose a warehouse of the same company.", "reserve_at")
-    needed = _undelivered(invoice)
+    needed = _undelivered(invoice, warehouse)
     if not needed:
         raise SalesError("This invoice has no goods left to reserve.", "reserve_at")
     release_invoice_stock(invoice, user)
     try:
-        for product, quantity in needed.items():
+        for (store, product), quantity in needed.items():
             reserve(
                 invoice.company,
-                warehouse,
+                store,
                 product,
                 quantity,
                 reference=invoice.number or f"Draft invoice #{invoice.pk}",
@@ -1474,7 +1487,7 @@ def freeze_invoice(invoice: Invoice, warehouse, user=None) -> Invoice:
             )
     except StockError as exc:
         raise SalesError(exc.message, "reserve_at") from exc
-    invoice.frozen_warehouse = warehouse
+    invoice.frozen_warehouse = _main_store(needed, warehouse)
     invoice.updated_by = user
     invoice.save(update_fields=["frozen_warehouse", "updated_by", "updated_at"])
     return invoice
@@ -1497,9 +1510,12 @@ def _settle_invoice_holds(invoice: Invoice, user=None) -> None:
     goods left from."""
     from apps.inventory.models import Reservation
 
-    left = {product.pk: quantity for product, quantity in _undelivered(invoice).items()}
+    left = {
+        (store.pk if store else None, product.pk): quantity
+        for (store, product), quantity in _undelivered(invoice, invoice.frozen_warehouse).items()
+    }
     for hold in _invoice_holds(invoice).select_for_update():
-        keep = min(hold.quantity, left.get(hold.product_id, ZERO))
+        keep = min(hold.quantity, left.get((hold.warehouse_id, hold.product_id), ZERO))
         if keep <= 0:
             hold.status = Reservation.Status.FULFILLED
         elif keep == hold.quantity:

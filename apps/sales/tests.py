@@ -1666,3 +1666,129 @@ def test_deleting_a_draft_quotation_lets_its_stock_go(
     # One that was sent can't be deleted, and keeps its stock.
     assert api.delete(f"{QT}{second}/").status_code == 400
     assert reserved_quantity(stocked, downlight) == 10
+
+
+def test_each_quotation_line_can_name_its_own_store(
+    admin_api, kuwait, stocked, warehouses, showroom1, customer, downlight
+):
+    """The goods are held in the store chosen on the line, and stay so on the invoice."""
+    from apps.inventory.services import reserved_quantity
+
+    second = warehouses["kw_sr1"]
+    move(
+        kuwait,
+        second,
+        downlight,
+        StockStatus.AVAILABLE,
+        Decimal(8),
+        on_date=date(2026, 3, 1),
+        move_type=StockMove.MoveType.ADJUSTMENT,
+        affects_cost=True,
+        unit_cost=Decimal("2"),
+    )
+
+    def held():
+        return reserved_quantity(stocked, downlight), reserved_quantity(second, downlight)
+
+    lines = [line(downlight, "10", "5"), {**line(downlight, "6", "5"), "warehouse": second.id}]
+    payload = invoice_payload(kuwait, showroom1, customer, lines)
+
+    # Only noted: nothing is held until it is asked for.
+    noted = admin_api.post(QT, payload, format="json").json()
+    assert [ln["warehouse_name"] for ln in noted["lines"]] == [None, second.name]
+    assert held() == (0, 0)
+
+    other_country = {**line(downlight, "1", "5"), "warehouse": warehouses["ae_main"].id}
+    assert (
+        admin_api.post(QT, {**payload, "lines": [other_country]}, format="json").status_code == 400
+    )
+
+    # One line too many for its store: nothing at all is held.
+    short = [lines[0], {**lines[1], "quantity": "9"}]
+    refused = admin_api.post(
+        QT, {**payload, "lines": short, "reserve_at": stocked.id}, format="json"
+    )
+    assert refused.status_code == 400 and second.name in str(refused.json())
+    assert held() == (0, 0)
+
+    quote = admin_api.post(QT, {**payload, "reserve_at": stocked.id}, format="json").json()
+    assert quote["frozen_warehouse"] == stocked.id and held() == (10, 6)
+
+    invoice = admin_api.post(f"{QT}{quote['id']}/convert/").json()
+    assert [ln["warehouse"] for ln in invoice["lines"]] == [None, second.id]
+    assert held() == (10, 6)
+    assert admin_api.post(f"{INV}{invoice['id']}/post/").status_code == 200
+
+    # Delivering from the second store settles that store's part only.
+    note = admin_api.post(
+        DN,
+        {
+            "company": kuwait.pk,
+            "date": DAY,
+            "invoice": invoice["id"],
+            "warehouse": second.id,
+            "lines": [{"invoice_line": invoice["lines"][1]["id"], "quantity": "4"}],
+        },
+        format="json",
+    )
+    assert note.status_code == 201, note.json()
+    assert admin_api.post(f"{DN}{note.json()['id']}/post/").status_code == 200
+    assert held() == (10, 2)
+
+    # Every line in its own store: that store is the one shown as holding the goods.
+    only = admin_api.post(
+        QT,
+        {**payload, "lines": [{**lines[1], "quantity": "1"}], "reserve_at": stocked.id},
+        format="json",
+    ).json()
+    assert only["frozen_warehouse"] == second.id and held() == (10, 3)
+
+
+def test_quotation_photos_are_for_reference_only(
+    admin_api, kuwait, showroom1, customer, make_role, make_user, books
+):
+    from io import BytesIO
+
+    from django.core.files.storage import default_storage
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from PIL import Image
+    from rest_framework.test import APIClient
+
+    from apps.sales.models import QuotationPhoto
+
+    def picture():
+        data = BytesIO()
+        Image.new("RGB", (20, 20), "navy").save(data, "JPEG")
+        return SimpleUploadedFile("site.jpg", data.getvalue(), content_type="image/jpeg")
+
+    # A photo can come first: a draft may be saved before its products are chosen.
+    quote = admin_api.post(
+        QT, invoice_payload(kuwait, showroom1, customer, []), format="json"
+    ).json()
+    url = f"{QT}{quote['id']}/"
+    assert quote["photos"] == [] and admin_api.post(f"{url}send/").status_code == 400
+
+    added = admin_api.post(f"{url}photos/", {"image": picture()}, format="multipart")
+    assert added.status_code == 201, added.json()
+    admin_api.post(f"{url}photos/", {"image": picture()}, format="multipart")
+    after = admin_api.get(url).json()
+    assert len(after["photos"]) == 2
+    assert {k: v for k, v in after.items() if k != "photos"} == {
+        k: v for k, v in quote.items() if k != "photos"
+    }
+    bad = SimpleUploadedFile("a.jpg", b"not a picture", content_type="image/jpeg")
+    assert admin_api.post(f"{url}photos/", {"image": bad}, format="multipart").status_code == 400
+
+    files = [photo.image.name for photo in QuotationPhoto.objects.all()]
+    viewer = make_role("viewer", "sales.quotation.view")
+    api = APIClient()
+    api.force_authenticate(make_user((viewer, kuwait, None)))
+    first = after["photos"][0]["id"]
+    assert api.delete(f"{url}photos/{first}/").status_code == 403
+    assert api.post(f"{url}photos/", {"image": picture()}, format="multipart").status_code == 403
+
+    left = admin_api.delete(f"{url}photos/{first}/").json()["photos"]
+    assert [photo["id"] for photo in left] == [after["photos"][1]["id"]]
+    assert not default_storage.exists(files[0]) and default_storage.exists(files[1])
+    assert admin_api.delete(url).status_code == 204
+    assert not default_storage.exists(files[1])

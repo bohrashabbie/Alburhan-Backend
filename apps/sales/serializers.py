@@ -98,9 +98,11 @@ class QuotationLineSerializer(LineSerializerBase):
     def get_product_spec(self, line) -> str:
         return spec_text(line.product) if line.product_id else ""
 
+    warehouse_name = serializers.CharField(source="warehouse.name", read_only=True, default=None)
+
     class Meta:
         model = QuotationLine
-        fields = LineSerializerBase.LINE_FIELDS + ["product_spec"]
+        fields = LineSerializerBase.LINE_FIELDS + ["product_spec", "warehouse", "warehouse_name"]
         read_only_fields = LineSerializerBase.READ_ONLY
 
 
@@ -110,6 +112,8 @@ class InvoiceLineSerializer(LineSerializerBase):
     taken_from = serializers.SerializerMethodField()
     # What was typed on the line itself; `discount_percent` also carries the invoice discount.
     line_discount_percent = serializers.SerializerMethodField()
+    # The store chosen for this line, when it was chosen line by line.
+    warehouse_name = serializers.CharField(source="warehouse.name", read_only=True, default=None)
 
     def get_line_discount_percent(self, line) -> str:
         own = line.own_discount_percent
@@ -118,6 +122,8 @@ class InvoiceLineSerializer(LineSerializerBase):
     class Meta:
         model = InvoiceLine
         fields = LineSerializerBase.LINE_FIELDS + [
+            "warehouse",
+            "warehouse_name",
             "line_discount_percent",
             "delivered_quantity",
             "returned_quantity",
@@ -236,6 +242,11 @@ class SalesDocumentSerializer(serializers.ModelSerializer):
             product: Product = line["product"]
             if not product.is_active:
                 raise serializers.ValidationError({"lines": f"{where}: {product.sku} is inactive."})
+            store = line.get("warehouse")
+            if store is not None and store.company_id != company.pk:
+                raise serializers.ValidationError(
+                    {"lines": f"{where}: choose a store of the same company."}
+                )
             quantity = line.get("quantity", Decimal(1))
             if quantity <= 0:
                 raise serializers.ValidationError({"lines": f"{where}: quantity must be positive."})
@@ -407,6 +418,20 @@ class QuotationSerializer(SalesDocumentSerializer):
     lines = QuotationLineSerializer(many=True)
     prepared_by_name = serializers.SerializerMethodField()
     attention = serializers.SerializerMethodField()
+    photos = serializers.SerializerMethodField()
+
+    @extend_schema_field(
+        {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}, "url": {"type": "string"}},
+            },
+        }
+    )
+    def get_photos(self, doc) -> list:
+        """For the staff's reference only: never on the printed quotation or its Excel file."""
+        return [{"id": photo.pk, "url": photo.image.url} for photo in doc.photos.all()]
 
     def get_prepared_by_name(self, doc) -> str | None:
         person = doc.created_by
@@ -487,6 +512,7 @@ class QuotationSerializer(SalesDocumentSerializer):
             "invoice_number",
             "prepared_by_name",
             "attention",
+            "photos",
             "lines",
             *AUDIT_FIELDS,
         ]

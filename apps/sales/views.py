@@ -15,6 +15,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.access.services import is_company_admin
+from apps.core.images import ImageUploadSerializer
 from apps.core.permissions import ErpPermission
 from apps.core.viewsets import (
     AuditedViewSetMixin,
@@ -35,6 +36,7 @@ from .models import (
     LooseDeliveryNote,
     Quotation,
     QuotationLine,
+    QuotationPhoto,
     Receipt,
     ReceiptAllocation,
     SalesSettings,
@@ -160,9 +162,10 @@ class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
         Prefetch(
             "lines",
             queryset=QuotationLine.objects.select_related(
-                "product", "product__uom", "product__category", "product__brand"
+                "product", "product__uom", "product__category", "product__brand", "warehouse"
             ),
         ),
+        "photos",
     )
     serializer_class = serializers.QuotationSerializer
     permission_resource = "sales.quotation"
@@ -177,6 +180,8 @@ class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
         "history": "sales.quotation.view",
         "unfreeze": "sales.quotation.freeze",
         "xlsx": "sales.quotation.view",
+        "add_photo": "sales.quotation.update",
+        "remove_photo": "sales.quotation.update",
         "dummy": "sales.quotation.view",
     }
     filterset_class = QuotationFilter
@@ -191,10 +196,41 @@ class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
     ordering_fields = ["date", "number", "total", "created_at"]
 
     def perform_destroy(self, instance):
-        """The stock held for a draft is let go with it."""
+        """The stock held for a draft is let go with it, and its photos leave the storage."""
+        files = [photo.image for photo in instance.photos.all()]
         with transaction.atomic():
             release_quotation_stock(instance, self.request.user)
             super().perform_destroy(instance)
+        for file in files:
+            file.delete(save=False)
+
+    MAX_PHOTOS = 10
+
+    @extend_schema(request=ImageUploadSerializer)
+    @action(detail=True, methods=["post"], url_path="photos")
+    def add_photo(self, request, pk=None):
+        """Keep a photo with the quotation, for reference only."""
+        quotation = self.get_object()
+        upload = ImageUploadSerializer(data=request.data)
+        upload.is_valid(raise_exception=True)
+        if quotation.photos.count() >= self.MAX_PHOTOS:
+            raise ValidationError(
+                {"image": f"A quotation can have at most {self.MAX_PHOTOS} photos."}
+            )
+        QuotationPhoto.objects.create(
+            quotation=quotation, image=upload.validated_data["image"], created_by=request.user
+        )
+        return Response(self._fresh(pk), status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["delete"], url_path=r"photos/(?P<photo_id>\d+)")
+    def remove_photo(self, request, pk=None, photo_id=None):
+        photo = self.get_object().photos.filter(pk=photo_id).first()
+        if photo is None:
+            raise NotFound("This photo is no longer there.")
+        file = photo.image
+        photo.delete()
+        file.delete(save=False)
+        return Response(self._fresh(pk))
 
     @action(detail=False, methods=["get"], url_path="dummy")
     def dummy(self, request):
@@ -460,7 +496,7 @@ class InvoiceViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
         Prefetch(
             "lines",
             queryset=InvoiceLine.objects.select_related(
-                "product", "product__uom", "product__category"
+                "product", "product__uom", "product__category", "warehouse"
             ).prefetch_related(
                 Prefetch(
                     "deliveries",
