@@ -180,6 +180,7 @@ class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
         "history": "sales.quotation.view",
         "unfreeze": "sales.quotation.freeze",
         "xlsx": "sales.quotation.view",
+        "outside_product": "sales.quotation.create",
         "add_photo": "sales.quotation.update",
         "remove_photo": "sales.quotation.update",
         "dummy": "sales.quotation.view",
@@ -203,6 +204,45 @@ class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
             super().perform_destroy(instance)
         for file in files:
             file.delete(save=False)
+
+    @action(detail=False, methods=["get", "post"], url_path="outside-product")
+    def outside_product(self, request):
+        """GET ?list=categories|units: what the form offers. POST: a product being quoted that
+        isn't in the catalogue yet (with a photo, if there is one). It joins the catalogue; no
+        stock is booked, since nothing has been bought."""
+        from apps.catalog.models import ProductCategory, UnitOfMeasure
+        from apps.catalog.serializers import (
+            ProductCategorySerializer,
+            ProductSerializer,
+            UnitOfMeasureSerializer,
+        )
+        from apps.inventory.serializers import OutsideProductSerializer
+        from apps.inventory.services import StockError, register_manual_product
+
+        if request.method == "GET":
+            units = request.query_params.get("list") == "units"
+            model, serializer = (
+                (UnitOfMeasure, UnitOfMeasureSerializer)
+                if units
+                else (ProductCategory, ProductCategorySerializer)
+            )
+            rows = serializer(
+                model.objects.filter(is_active=True), many=True, context={"request": request}
+            ).data
+            return Response({"count": len(rows), "next": None, "previous": None, "results": rows})
+        data = OutsideProductSerializer(data=request.data)
+        data.is_valid(raise_exception=True)
+        try:
+            with transaction.atomic():
+                product, _ = register_manual_product(
+                    request.user, data.validated_data, source="a quotation"
+                )
+        except StockError as exc:
+            raise ValidationError({exc.field or "detail": exc.message}) from exc
+        return Response(
+            {"product": ProductSerializer(product, context={"request": request}).data},
+            status=status.HTTP_201_CREATED,
+        )
 
     MAX_PHOTOS = 10
 

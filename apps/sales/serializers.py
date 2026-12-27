@@ -26,7 +26,7 @@ from .models import (
     ReceiptAllocation,
     SalesSettings,
 )
-from .services import SalesError, delivery_status, document_rate, recompute
+from .services import SalesError, delivery_status, document_rate, line_parts, recompute
 
 AUDIT_FIELDS = ["created_at", "updated_at", "created_by", "updated_by"]
 ZERO = Decimal("0")
@@ -91,29 +91,76 @@ class LineSerializerBase(serializers.ModelSerializer):
     READ_ONLY = ["id", "net_amount", "tax_amount", "total_amount"]
 
 
-class QuotationLineSerializer(LineSerializerBase):
+LINE_STORE_FIELDS = ["warehouse", "warehouse_name", "more_stores", "from_stores"]
+
+
+class LineStoresMixin(serializers.Serializer):
+    """The stores chosen for one line. `more_stores` is what other stores add when `warehouse`
+    hasn't enough; `from_stores` lists them all by name, for reading."""
+
+    warehouse_name = serializers.CharField(source="warehouse.name", read_only=True, default=None)
+    from_stores = serializers.SerializerMethodField()
+
+    @extend_schema_field({"type": "array", "items": {"type": "object"}})
+    def get_from_stores(self, line) -> list:
+        if not line.warehouse_id:
+            return []
+        return [
+            {"warehouse": store.pk, "name": store.name, "quantity": str(quantity)}
+            for store, quantity in line_parts(line)
+        ]
+
+
+def check_more_stores(line: dict, company, quantity: Decimal) -> list:
+    """The other stores of a line as they are kept, or a ValidationError with the reason."""
+    from apps.organization.models import Warehouse
+
+    rows = line.get("more_stores") or []
+    if not rows:
+        return []
+    if line.get("warehouse") is None:
+        raise serializers.ValidationError("choose the first store.")
+    used, kept, total = {line["warehouse"].pk}, [], ZERO
+    for row in rows if isinstance(rows, list) else [None]:
+        try:
+            store, part = int(row["warehouse"]), Decimal(str(row["quantity"]))
+        except (TypeError, KeyError, ValueError, ArithmeticError):
+            raise serializers.ValidationError("choose each store and its quantity.") from None
+        if store in used:
+            raise serializers.ValidationError("each store can be chosen once.")
+        if not part.is_finite() or part <= 0:
+            raise serializers.ValidationError("the quantity from each store must be positive.")
+        if not line["product"].uom.allow_decimal and part != part.to_integral_value():
+            raise serializers.ValidationError("the quantity from each store must be whole.")
+        used.add(store)
+        total += part
+        kept.append({"warehouse": store, "quantity": str(part)})
+    if Warehouse.objects.filter(pk__in=used, company=company).count() != len(used):
+        raise serializers.ValidationError("choose a store of the same company.")
+    if total >= quantity:
+        raise serializers.ValidationError("the other stores give more than the line needs.")
+    return kept
+
+
+class QuotationLineSerializer(LineStoresMixin, LineSerializerBase):
     # The full specification, printed under the code on Al-Burhan's quotation layout.
     product_spec = serializers.SerializerMethodField()
 
     def get_product_spec(self, line) -> str:
         return spec_text(line.product) if line.product_id else ""
 
-    warehouse_name = serializers.CharField(source="warehouse.name", read_only=True, default=None)
-
     class Meta:
         model = QuotationLine
-        fields = LineSerializerBase.LINE_FIELDS + ["product_spec", "warehouse", "warehouse_name"]
+        fields = LineSerializerBase.LINE_FIELDS + ["product_spec", *LINE_STORE_FIELDS]
         read_only_fields = LineSerializerBase.READ_ONLY
 
 
-class InvoiceLineSerializer(LineSerializerBase):
+class InvoiceLineSerializer(LineStoresMixin, LineSerializerBase):
     # Which store each part of the line was (or is to be) taken from: one entry per delivery
     # note. A till sale split over several stores has one delivery note per store.
     taken_from = serializers.SerializerMethodField()
     # What was typed on the line itself; `discount_percent` also carries the invoice discount.
     line_discount_percent = serializers.SerializerMethodField()
-    # The store chosen for this line, when it was chosen line by line.
-    warehouse_name = serializers.CharField(source="warehouse.name", read_only=True, default=None)
 
     def get_line_discount_percent(self, line) -> str:
         own = line.own_discount_percent
@@ -122,8 +169,7 @@ class InvoiceLineSerializer(LineSerializerBase):
     class Meta:
         model = InvoiceLine
         fields = LineSerializerBase.LINE_FIELDS + [
-            "warehouse",
-            "warehouse_name",
+            *LINE_STORE_FIELDS,
             "line_discount_percent",
             "delivered_quantity",
             "returned_quantity",
@@ -250,6 +296,13 @@ class SalesDocumentSerializer(serializers.ModelSerializer):
             quantity = line.get("quantity", Decimal(1))
             if quantity <= 0:
                 raise serializers.ValidationError({"lines": f"{where}: quantity must be positive."})
+            if "more_stores" in line:
+                try:
+                    line["more_stores"] = check_more_stores(line, company, quantity)
+                except serializers.ValidationError as exc:
+                    raise serializers.ValidationError(
+                        {"lines": f"{where}: {exc.detail[0]}"}
+                    ) from None
             if not product.uom.allow_decimal and quantity != quantity.to_integral_value():
                 if "restock" in line:
                     # A return: part of a piece can be given back as money (a price correction),

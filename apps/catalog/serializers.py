@@ -130,6 +130,8 @@ class ProductSerializer(serializers.ModelSerializer):
     brand_name = serializers.CharField(source="brand.name", read_only=True, default=None)
     uom_code = serializers.CharField(source="uom.code", read_only=True)
     image_url = serializers.SerializerMethodField()
+    # The uploaded datasheet (a link that expires), beside `datasheet_url`, a typed link.
+    datasheet_pdf = serializers.SerializerMethodField()
     # Filled on the list when a company is chosen (see ProductViewSet.list).
     stock_quantity = serializers.DecimalField(
         max_digits=18, decimal_places=4, read_only=True, default=None
@@ -181,6 +183,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "rack_no",
             "is_featured",
             "datasheet_url",
+            "datasheet_pdf",
             "weight_kg",
             "standard_cost",
             "income_account",
@@ -198,6 +201,9 @@ class ProductSerializer(serializers.ModelSerializer):
 
     def get_image_url(self, product) -> str | None:
         return image_url(product, "image")
+
+    def get_datasheet_pdf(self, product) -> str | None:
+        return image_url(product, "datasheet")
 
     def validate_barcode(self, value):
         value = (value or "").strip() or None

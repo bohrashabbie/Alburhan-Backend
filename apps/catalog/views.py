@@ -64,6 +64,7 @@ class ProductViewSet(AuditedModelViewSet):
     ]
     action_permissions = {
         "image": "catalog.product.update",
+        "datasheet": "catalog.product.update",
         "import_csv": "catalog.product.create",
         "export": "catalog.product.view",
     }
@@ -71,6 +72,29 @@ class ProductViewSet(AuditedModelViewSet):
     ordering_fields = ["sku", "name", "wattage", "created_at", "stock_quantity", "list_price"]
 
     image = image_action("image", "catalog.product.update")
+
+    @extend_schema(request=None)
+    @action(detail=True, methods=["post", "delete"])
+    def datasheet(self, request, pk=None):
+        """Set (multipart `file`, a PDF up to 5 MB) or remove the product's datasheet."""
+        product = self.get_object()
+        file = None
+        if request.method == "POST":
+            file = request.FILES.get("file")
+            if file is None:
+                raise ValidationError({"file": "Choose a PDF."})
+            if file.size > 5 * 1024 * 1024:
+                raise ValidationError({"file": "The PDF must be 5 MB or smaller."})
+            start = file.read(1024)
+            file.seek(0)
+            if not file.name.lower().endswith(".pdf") or b"%PDF-" not in start:
+                raise ValidationError({"file": "Use a PDF file."})
+        if product.datasheet:
+            product.datasheet.delete(save=False)
+        product.datasheet = file
+        product.updated_by = request.user
+        product.save()
+        return Response(self.get_serializer(product).data)
 
     def _stock_company(self):
         """The company whose quantities, price and cost the list shows (?company=), when the

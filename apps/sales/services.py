@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.utils import timezone
 
 from apps.accounting.models import AccountingSettings
@@ -182,6 +182,7 @@ def convert_quotation(quotation: Quotation, user=None) -> Invoice:
                 sequence=line.sequence,
                 boq_line=line.boq_line,
                 warehouse=line.warehouse,
+                more_stores=line.more_stores,
             )
             for line in lines
         ]
@@ -425,7 +426,7 @@ def post_delivery(delivery: DeliveryNote, user=None, negative_ok=frozenset()) ->
             cost_total += -stock_move.value
         invoice_line.delivered_quantity += line.quantity
         invoice_line.save(update_fields=["delivered_quantity"])
-    _settle_invoice_holds(invoice, user)
+    _settle_invoice_holds(invoice, user, delivery)
 
     if cost_total > 0:
         if accounts.cost_of_sales is None or accounts.inventory is None:
@@ -1356,6 +1357,19 @@ def customer_balance(customer) -> dict:
 # --- Frozen stock: holding a quotation's goods for the customer ---------------------------------
 
 
+def line_parts(line, default=None) -> list[tuple]:
+    """[(store, quantity)] a line's goods come from: its own store (or `default`), then the other
+    stores that make up what it hasn't."""
+    extra = line.more_stores or []
+    if not extra:
+        return [(line.warehouse or default, line.quantity)]
+    from apps.organization.models import Warehouse
+
+    stores = Warehouse.objects.in_bulk([row["warehouse"] for row in extra])
+    others = [(stores[row["warehouse"]], Decimal(row["quantity"])) for row in extra]
+    return [(line.warehouse or default, line.quantity - sum(q for _, q in others)), *others]
+
+
 def _main_store(needed: dict, warehouse):
     """The store shown as the one holding the goods: the chosen one, unless every line named
     another."""
@@ -1383,8 +1397,9 @@ def freeze_quotation(quotation: Quotation, warehouse, user=None) -> Quotation:
     needed: dict = {}
     for line in quotation.lines.select_related("product", "warehouse"):
         if line.product.product_type == "stock":
-            key = (line.warehouse or warehouse, line.product)
-            needed[key] = needed.get(key, Decimal("0")) + line.quantity
+            for store, quantity in line_parts(line, warehouse):
+                key = (store, line.product)
+                needed[key] = needed.get(key, Decimal("0")) + quantity
     if not needed:
         raise SalesError("This quotation has no stock items to hold.")
     if not quotation.number:
@@ -1441,15 +1456,31 @@ def _invoice_holds(invoice: Invoice):
     )
 
 
-def _undelivered(invoice: Invoice, warehouse=None) -> dict:
+def _undelivered(invoice: Invoice, warehouse=None, delivering=None) -> dict:
     """{(store, product): quantity} of the invoice's goods that have not left a store yet. The
-    store is the one chosen on the line, or else `warehouse`."""
+    stores are those chosen on the line, or else `warehouse`. `delivering` is a delivery note
+    being posted, which counts as posted."""
     needed: dict = {}
     for line in invoice.lines.select_related("product", "product__uom", "warehouse"):
         left = line.quantity - line.delivered_quantity - line.returned_quantity
         if line.product.product_type == Product.ProductType.STOCK and left > 0:
-            key = (line.warehouse or warehouse, line.product)
-            needed[key] = needed.get(key, ZERO) + left
+            parts = line_parts(line, warehouse)
+            if len(parts) > 1:
+                gone = dict(
+                    line.deliveries.filter(
+                        Q(delivery__status=DeliveryNote.Status.POSTED) | Q(delivery=delivering)
+                    )
+                    .values_list("delivery__warehouse")
+                    .annotate(total=Sum("quantity"))
+                    .order_by()
+                )
+                parts = [(store, max(q - gone.get(store.pk, ZERO), ZERO)) for store, q in parts]
+            for store, part in parts:
+                take = min(part, left)  # never more than is still to be delivered in all
+                left -= take
+                if take > 0:
+                    key = (store, line.product)
+                    needed[key] = needed.get(key, ZERO) + take
     return needed
 
 
@@ -1505,14 +1536,16 @@ def release_invoice_stock(invoice: Invoice, user=None) -> int:
     return released
 
 
-def _settle_invoice_holds(invoice: Invoice, user=None) -> None:
+def _settle_invoice_holds(invoice: Invoice, user=None, delivering=None) -> None:
     """After a delivery: keep reserved only what is still to be delivered, whichever store the
     goods left from."""
     from apps.inventory.models import Reservation
 
     left = {
         (store.pk if store else None, product.pk): quantity
-        for (store, product), quantity in _undelivered(invoice, invoice.frozen_warehouse).items()
+        for (store, product), quantity in _undelivered(
+            invoice, invoice.frozen_warehouse, delivering
+        ).items()
     }
     for hold in _invoice_holds(invoice).select_for_update():
         keep = min(hold.quantity, left.get((hold.warehouse_id, hold.product_id), ZERO))

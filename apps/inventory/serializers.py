@@ -4,6 +4,7 @@ from django.db import transaction
 from rest_framework import serializers
 
 from apps.catalog.models import Product, ProductCategory, UnitOfMeasure
+from apps.core.images import ImageUploadSerializer
 from apps.organization.models import Warehouse
 
 from .models import (
@@ -515,13 +516,14 @@ class StockEntrySerializer(serializers.Serializer):
     )
 
 
-class ManualProductSerializer(serializers.Serializer):
+class ManualProductSerializer(ImageUploadSerializer):
     """A product typed into a transfer that isn't in the catalogue yet."""
 
     warehouse = serializers.PrimaryKeyRelatedField(queryset=Warehouse.objects.all())
     sku = serializers.CharField(max_length=50, required=False, allow_blank=True, default="")
     name = serializers.CharField(max_length=200)
     name_ar = serializers.CharField(max_length=200, required=False, allow_blank=True, default="")
+    image = serializers.ImageField(required=False)
     category = serializers.PrimaryKeyRelatedField(queryset=ProductCategory.objects.all())
     uom = serializers.PrimaryKeyRelatedField(queryset=UnitOfMeasure.objects.all())
     quantity = serializers.DecimalField(
@@ -530,3 +532,11 @@ class ManualProductSerializer(serializers.Serializer):
     unit_cost = serializers.DecimalField(
         max_digits=18, decimal_places=4, min_value=Decimal(0), required=False, allow_null=True
     )
+
+
+class OutsideProductSerializer(ManualProductSerializer):
+    """An outside product on a quotation: it is in no store yet."""
+
+    warehouse = None
+    quantity = None
+    unit_cost = None

@@ -432,3 +432,42 @@ def test_product_list_shows_quantity_price_and_cost(
     assert Decimal(row["stock_quantity"]) == 10 and row["average_cost"] is None
     sheet = api.get("/api/v1/catalog/products/export/", {"company": kuwait.id})
     assert "Cost" not in sheet.content.decode("utf-8-sig").splitlines()[0]
+
+
+@pytest.mark.django_db
+def test_a_product_keeps_its_datasheet_as_a_pdf(make_role, make_user, kuwait):
+    from django.core.files.storage import default_storage
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from rest_framework.test import APIClient
+
+    from apps.catalog.models import Product, ProductCategory, UnitOfMeasure
+
+    product = Product.objects.create(
+        sku="PDF-1",
+        name="Lamp",
+        category=ProductCategory.objects.create(code="pdf", name="Lamps"),
+        uom=UnitOfMeasure.objects.get(code="PCS"),
+    )
+    url = f"/api/v1/catalog/products/{product.pk}/datasheet/"
+
+    def pdf(name="sheet.pdf", content=b"%PDF-1.7 lamp"):
+        return {"file": SimpleUploadedFile(name, content, content_type="application/pdf")}
+
+    viewer, editor = APIClient(), APIClient()
+    codes = ["catalog.product.view", "catalog.product.update"]
+    viewer.force_authenticate(make_user((make_role("v", codes[0]), kuwait, None)))
+    editor.force_authenticate(make_user((make_role("e", *codes), kuwait, None)))
+    assert viewer.post(url, pdf(), format="multipart").status_code == 403
+    assert editor.post(url, {}, format="multipart").status_code == 400
+    assert editor.post(url, pdf("sheet.exe"), format="multipart").status_code == 400
+    assert editor.post(url, pdf(content=b"a page"), format="multipart").status_code == 400
+    big = b"%PDF-" + b"0" * (5 * 1024 * 1024)
+    assert editor.post(url, pdf(content=big), format="multipart").status_code == 400
+
+    done = editor.post(url, pdf(), format="multipart")
+    assert done.status_code == 200 and ".pdf" in done.json()["datasheet_pdf"]
+    product.refresh_from_db()
+    first = product.datasheet.name
+    assert editor.post(url, pdf(), format="multipart").status_code == 200
+    assert not default_storage.exists(first)
+    assert editor.delete(url).json()["datasheet_pdf"] is None

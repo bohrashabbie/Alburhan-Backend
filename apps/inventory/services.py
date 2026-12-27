@@ -771,8 +771,9 @@ def register_manual_product(
     user, data: dict, source: str = "a transfer"
 ) -> tuple[Product, StockAdjustment | None]:
     """Put a product that isn't in the catalogue yet into the catalogue, and book the quantity
-    in hand into the sending store, so it can go on a transfer straight away."""
-    warehouse = data["warehouse"]
+    in hand into the sending store, so it can go on a transfer straight away. Without a warehouse
+    (a quotation) nothing is booked."""
+    warehouse = data.get("warehouse")
     sku = (data.get("sku") or "").strip().upper()
     if sku:
         if Product.objects.filter(sku__iexact=sku).exists():
@@ -789,12 +790,15 @@ def register_manual_product(
         name_ar=(data.get("name_ar") or "").strip(),
         category=data["category"],
         uom=data["uom"],
-        notes=f"Added from {source} at {warehouse.name}.",
+        notes=f"Added from {source} at {warehouse.name}." if warehouse else f"Added from {source}.",
         created_by=user,
         updated_by=user,
     )
+    if data.get("image"):
+        product.image = data["image"]
+        product.save()
     adjustment = None
-    if data.get("quantity"):
+    if data.get("quantity") and warehouse:
         adjustment = StockAdjustment.objects.create(
             company=warehouse.company,
             date=timezone.localdate(),

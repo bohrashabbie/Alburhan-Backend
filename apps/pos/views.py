@@ -123,7 +123,12 @@ class RegisterViewSet(CompanyScopedModelViewSet):
                     context={"request": request},
                 ).data
             return Response({"count": len(rows), "next": None, "previous": None, "results": rows})
-        data = ManualProductSerializer(data={**request.data, "warehouse": register.warehouse_id})
+        data = ManualProductSerializer(
+            data={
+                **{key: request.data[key] for key in request.data},
+                "warehouse": register.warehouse_id,
+            }
+        )
         data.is_valid(raise_exception=True)
         try:
             price = Decimal(str(request.data.get("price") or 0))

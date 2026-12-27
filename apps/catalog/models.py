@@ -179,6 +179,9 @@ class Product(AuditedModel):
     )
     is_featured = models.BooleanField(default=False)
     datasheet_url = models.URLField(blank=True, help_text=_("Link to the technical datasheet."))
+    datasheet = models.FileField(
+        upload_to=upload_path("datasheets"), blank=True, help_text=_("The datasheet as a PDF.")
+    )
     warranty_months = models.PositiveSmallIntegerField(null=True, blank=True)
     weight_kg = models.DecimalField(
         max_digits=8, decimal_places=3, null=True, blank=True, validators=[MinValueValidator(0)]

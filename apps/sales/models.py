@@ -31,6 +31,14 @@ def line_store():
     )
 
 
+def more_line_stores():
+    """When one store hasn't enough: the other stores and what each gives,
+    [{"warehouse": id, "quantity": "66"}]. The line's own store gives the rest."""
+    return models.JSONField(
+        default=list, blank=True, db_default=models.Value([], models.JSONField())
+    )
+
+
 class SalesSettings(AuditedModel):
     """Per-company defaults for selling."""
 
@@ -192,6 +200,7 @@ class Quotation(SalesDocumentMixin, CompanyScopedModel):
 class QuotationLine(SalesLineMixin):
     quotation = models.ForeignKey(Quotation, on_delete=models.CASCADE, related_name="lines")
     warehouse = line_store()
+    more_stores = more_line_stores()
 
     def __str__(self):
         return f"{self.product_id} × {self.quantity}"
@@ -299,6 +308,7 @@ class Invoice(SalesDocumentMixin, CompanyScopedModel):
 class InvoiceLine(SalesLineMixin):
     invoice = models.ForeignKey(Invoice, on_delete=models.CASCADE, related_name="lines")
     warehouse = line_store()
+    more_stores = more_line_stores()
     # The line's own discount when the invoice also has a discount on the whole of it
     # (`discount_percent` then holds both together).
     own_discount_percent = models.DecimalField(

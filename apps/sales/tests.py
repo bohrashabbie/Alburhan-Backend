@@ -1792,3 +1792,115 @@ def test_quotation_photos_are_for_reference_only(
     assert not default_storage.exists(files[0]) and default_storage.exists(files[1])
     assert admin_api.delete(url).status_code == 204
     assert not default_storage.exists(files[1])
+
+
+def test_one_line_can_come_from_two_stores(
+    admin_api, kuwait, stocked, warehouses, showroom1, customer, downlight
+):
+    """What the first store hasn't is made up from another; the customer still sees one line."""
+    from apps.inventory.services import reserved_quantity
+
+    second = warehouses["kw_sr1"]
+    move(
+        kuwait,
+        second,
+        downlight,
+        StockStatus.AVAILABLE,
+        Decimal(30),
+        on_date=date(2026, 3, 1),
+        move_type=StockMove.MoveType.ADJUSTMENT,
+        affects_cost=True,
+        unit_cost=Decimal("2"),
+    )
+
+    def held():
+        return reserved_quantity(stocked, downlight), reserved_quantity(second, downlight)
+
+    def make(*more, quantity="66", first=stocked.id):
+        row = {
+            **line(downlight, quantity, "5"),
+            "warehouse": first,
+            "more_stores": [{"warehouse": store, "quantity": part} for store, part in more],
+        }
+        payload = invoice_payload(kuwait, showroom1, customer, [row], reserve_at=stocked.id)
+        return admin_api.post(QT, payload, format="json")
+
+    assert make().status_code == 400  # the first store has 50 only
+    for bad in (
+        make((second.id, "66")),
+        make((second.id, "0")),
+        make((second.id, "1.5")),
+        make((stocked.id, "16")),
+        make((second.id, "8"), (second.id, "8")),
+        make((warehouses["ae_main"].id, "16")),
+        make((second.id, "16"), first=None),
+        make((second.id, "many")),
+    ):
+        assert bad.status_code == 400, bad.json()
+    assert Quotation.objects.count() == 0 and held() == (0, 0)
+
+    made = make((second.id, "16"))
+    assert made.status_code == 201, made.json()
+    quote = made.json()
+    assert len(quote["lines"]) == 1 and held() == (50, 16)
+    assert [(s["name"], Decimal(s["quantity"])) for s in quote["lines"][0]["from_stores"]] == [
+        (stocked.name, 50),
+        (second.name, 16),
+    ]
+
+    invoice = admin_api.post(f"{QT}{quote['id']}/convert/").json()
+    assert len(invoice["lines"][0]["from_stores"]) == 2 and held() == (50, 16)
+    assert admin_api.post(f"{INV}{invoice['id']}/post/").status_code == 200
+
+    def deliver(store, quantity):
+        note = admin_api.post(
+            DN,
+            {
+                "company": kuwait.pk,
+                "date": DAY,
+                "invoice": invoice["id"],
+                "warehouse": store.id,
+                "lines": [{"invoice_line": invoice["lines"][0]["id"], "quantity": quantity}],
+            },
+            format="json",
+        )
+        return admin_api.post(f"{DN}{note.json()['id']}/post/")
+
+    assert deliver(second, "10").status_code == 200
+    assert held() == (50, 6)
+    assert deliver(stocked, "50").status_code == 200
+    assert held() == (0, 6)
+    assert deliver(second, "6").status_code == 200
+    assert held() == (0, 0)
+
+
+def test_an_outside_product_is_added_with_its_photo_while_quoting(
+    kuwait, stocked, downlight, make_role, make_user
+):
+    from io import BytesIO
+
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from PIL import Image
+    from rest_framework.test import APIClient
+
+    data = BytesIO()
+    Image.new("RGB", (20, 20), "navy").save(data, "JPEG")
+    photo = SimpleUploadedFile("lamp.jpg", data.getvalue(), content_type="image/jpeg")
+    url = f"{QT}outside-product/"
+    body = {"name": "Outside lamp", "category": downlight.category_id, "uom": downlight.uom_id}
+    viewer, seller = APIClient(), APIClient()
+    viewer.force_authenticate(make_user((make_role("v", "sales.quotation.view"), kuwait, None)))
+    seller.force_authenticate(make_user((make_role("s", "sales.quotation.create"), kuwait, None)))
+
+    assert viewer.post(url, body, format="json").status_code == 403
+    assert seller.get(url, {"list": "categories"}).json()["count"] >= 1
+    assert seller.get(url, {"list": "units"}).json()["count"] >= 1
+    made = seller.post(url, {**body, "image": photo}, format="multipart")
+    assert made.status_code == 201, made.json()
+    product = Product.objects.get(pk=made.json()["product"]["id"])
+    assert product.sku == "OUTSIDE-LAMP" and product.image and made.json()["product"]["image_url"]
+    assert not StockBalance.objects.filter(product=product).exists()
+    plain = seller.post(url, {**body, "name": "No photo"}, format="json")
+    assert plain.status_code == 201 and plain.json()["product"]["image_url"] is None
+    bad = SimpleUploadedFile("a.jpg", b"no", content_type="image/jpeg")
+    assert seller.post(url, {**body, "image": bad}, format="multipart").status_code == 400
