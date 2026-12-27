@@ -15,7 +15,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.access.services import is_company_admin
-from apps.core.images import ImageUploadSerializer
+from apps.core.images import ImageUploadSerializer, check_pdf
 from apps.core.permissions import ErpPermission
 from apps.core.viewsets import (
     AuditedViewSetMixin,
@@ -249,16 +249,22 @@ class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
     @extend_schema(request=ImageUploadSerializer)
     @action(detail=True, methods=["post"], url_path="photos")
     def add_photo(self, request, pk=None):
-        """Keep a photo with the quotation, for reference only."""
+        """Keep a photo (multipart `image`) or a PDF (`file`) with the quotation, for reference
+        only."""
         quotation = self.get_object()
-        upload = ImageUploadSerializer(data=request.data)
-        upload.is_valid(raise_exception=True)
+        pdf = request.FILES.get("file")
+        if pdf is not None:
+            file, name = check_pdf(pdf), pdf.name[-200:]
+        else:
+            upload = ImageUploadSerializer(data=request.data)
+            upload.is_valid(raise_exception=True)
+            file, name = upload.validated_data["image"], ""
         if quotation.photos.count() >= self.MAX_PHOTOS:
             raise ValidationError(
-                {"image": f"A quotation can have at most {self.MAX_PHOTOS} photos."}
+                {"image": f"A quotation can have at most {self.MAX_PHOTOS} photos and PDFs."}
             )
         QuotationPhoto.objects.create(
-            quotation=quotation, image=upload.validated_data["image"], created_by=request.user
+            quotation=quotation, image=file, pdf_name=name, created_by=request.user
         )
         return Response(self._fresh(pk), status=status.HTTP_201_CREATED)
 
@@ -266,7 +272,7 @@ class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
     def remove_photo(self, request, pk=None, photo_id=None):
         photo = self.get_object().photos.filter(pk=photo_id).first()
         if photo is None:
-            raise NotFound("This photo is no longer there.")
+            raise NotFound("This file is no longer there.")
         file = photo.image
         photo.delete()
         file.delete(save=False)

@@ -478,13 +478,20 @@ class QuotationSerializer(SalesDocumentSerializer):
             "type": "array",
             "items": {
                 "type": "object",
-                "properties": {"id": {"type": "integer"}, "url": {"type": "string"}},
+                "properties": {
+                    "id": {"type": "integer"},
+                    "url": {"type": "string"},
+                    "pdf_name": {"type": "string"},
+                },
             },
         }
     )
     def get_photos(self, doc) -> list:
         """For the staff's reference only: never on the printed quotation or its Excel file."""
-        return [{"id": photo.pk, "url": photo.image.url} for photo in doc.photos.all()]
+        return [
+            {"id": photo.pk, "url": photo.image.url, "pdf_name": photo.pdf_name}
+            for photo in doc.photos.all()
+        ]
 
     def get_prepared_by_name(self, doc) -> str | None:
         person = doc.created_by

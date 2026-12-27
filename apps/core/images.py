@@ -42,6 +42,22 @@ class ImageUploadSerializer(serializers.Serializer):
         return file
 
 
+MAX_PDF_BYTES = 5 * 1024 * 1024
+
+
+def check_pdf(file):
+    """An uploaded PDF of at most 5 MB, or a ValidationError on `file`."""
+    if file is None:
+        raise ValidationError({"file": "Choose a PDF."})
+    if file.size > MAX_PDF_BYTES:
+        raise ValidationError({"file": "The PDF must be 5 MB or smaller."})
+    start = file.read(1024)
+    file.seek(0)
+    if not file.name.lower().endswith(".pdf") or b"%PDF-" not in start:
+        raise ValidationError({"file": "Use a PDF file."})
+    return file
+
+
 def image_url(instance, field: str) -> str | None:
     """A signed link that expires (private bucket); the frontend re-fetches it with the data."""
     file = getattr(instance, field)

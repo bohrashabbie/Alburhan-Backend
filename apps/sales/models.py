@@ -207,11 +207,13 @@ class QuotationLine(SalesLineMixin):
 
 
 class QuotationPhoto(models.Model):
-    """A picture kept with a quotation for the staff's own reference (the site, a sample). It is
-    never printed or sent and changes nothing on the quotation."""
+    """A picture or a PDF kept with a quotation for the staff's own reference (the site, a
+    sample, the customer's list). It is never printed or sent and changes nothing on the quotation."""
 
     quotation = models.ForeignKey(Quotation, on_delete=models.CASCADE, related_name="photos")
-    image = models.ImageField(upload_to=quotation_photo_path)
+    image = models.FileField(upload_to=quotation_photo_path)
+    # A PDF's own file name, to tell them apart; empty for a picture.
+    pdf_name = models.CharField(max_length=200, blank=True, default="", db_default="")
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="+"
     )

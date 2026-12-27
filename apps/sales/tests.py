@@ -1794,6 +1794,35 @@ def test_quotation_photos_are_for_reference_only(
     assert not default_storage.exists(files[1])
 
 
+def test_a_quotation_keeps_reference_pdfs(admin_api, kuwait, showroom1, customer, books):
+    from django.core.files.storage import default_storage
+    from django.core.files.uploadedfile import SimpleUploadedFile
+
+    from apps.sales.models import QuotationPhoto
+
+    quote = admin_api.post(
+        QT, invoice_payload(kuwait, showroom1, customer, []), format="json"
+    ).json()
+    url = f"{QT}{quote['id']}/photos/"
+
+    def send(name, content):
+        return admin_api.post(url, {"file": SimpleUploadedFile(name, content)}, format="multipart")
+
+    for bad in (
+        send("list.pdf", b"not a pdf"),
+        send("list.exe", b"%PDF-1.4"),
+        send("big.pdf", b"%PDF-1.4" + b"0" * 5 * 1024 * 1024),
+    ):
+        assert bad.status_code == 400 and "file" in str(bad.json())
+    saved = send("Customer list.pdf", b"%PDF-1.4 test")
+    assert saved.status_code == 201, saved.json()
+    (row,) = saved.json()["photos"]
+    assert row["pdf_name"] == "Customer list.pdf" and ".pdf" in row["url"]
+    stored = QuotationPhoto.objects.get().image.name
+    assert admin_api.delete(f"{url}{row['id']}/").json()["photos"] == []
+    assert not default_storage.exists(stored)
+
+
 def test_one_line_can_come_from_two_stores(
     admin_api, kuwait, stocked, warehouses, showroom1, customer, downlight
 ):
