@@ -14,6 +14,7 @@ from rest_framework.views import APIView
 from apps.access.models import UserRole
 from apps.access.outdoor import hidden_branches, hidden_warehouses
 from apps.access.services import companies_with
+from apps.core.attachments import AttachmentsMixin
 from apps.core.permissions import ErpPermission
 from apps.core.viewsets import CompanyScopedModelViewSet, CompanyScopedViewSetMixin
 from apps.organization.models import Company, Warehouse
@@ -91,7 +92,7 @@ class WarehouseDocumentViewSet(CompanyScopedModelViewSet):
         super().perform_destroy(instance)
 
 
-class AdjustmentViewSet(WarehouseDocumentViewSet):
+class AdjustmentViewSet(AttachmentsMixin, WarehouseDocumentViewSet):
     queryset = StockAdjustment.objects.select_related(
         "warehouse", "journal_entry"
     ).prefetch_related(
@@ -154,7 +155,7 @@ class AdjustmentViewSet(WarehouseDocumentViewSet):
         )
 
 
-class TransferViewSet(CompanyScopedModelViewSet):
+class TransferViewSet(AttachmentsMixin, CompanyScopedModelViewSet):
     queryset = StockTransfer.objects.select_related(
         "from_warehouse", "to_warehouse", "rest_of"
     ).prefetch_related(
@@ -386,7 +387,7 @@ class TransferViewSet(CompanyScopedModelViewSet):
         )
 
 
-class CountViewSet(WarehouseDocumentViewSet):
+class CountViewSet(AttachmentsMixin, WarehouseDocumentViewSet):
     queryset = StockCount.objects.select_related("warehouse", "journal_entry").prefetch_related(
         Prefetch("lines", queryset=StockCountLine.objects.select_related("product", "product__uom"))
     )

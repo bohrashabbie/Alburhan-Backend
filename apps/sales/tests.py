@@ -1823,6 +1823,68 @@ def test_a_quotation_keeps_reference_pdfs(admin_api, kuwait, showroom1, customer
     assert not default_storage.exists(stored)
 
 
+def test_any_document_keeps_photos_and_pdfs(
+    admin_api,
+    kuwait,
+    showroom1,
+    customer,
+    downlight,
+    make_role,
+    make_user,
+    books,
+    django_capture_on_commit_callbacks,
+):
+    from io import BytesIO
+
+    from django.core.files.storage import default_storage
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from PIL import Image
+    from rest_framework.test import APIClient
+
+    from apps.core.models import Attachment
+
+    data = BytesIO()
+    Image.new("RGB", (20, 20), "navy").save(data, "JPEG")
+
+    def picture():
+        return SimpleUploadedFile("site.jpg", data.getvalue(), content_type="image/jpeg")
+
+    payload = invoice_payload(kuwait, showroom1, customer, [line(downlight, "1", "5")])
+    invoice = admin_api.post(INV, payload, format="json").json()
+    url = f"{INV}{invoice['id']}/attachments/"
+    assert admin_api.get(url).json() == []
+    assert admin_api.post(url, {"image": picture()}, format="multipart").status_code == 201
+    pdf = SimpleUploadedFile("Order.pdf", b"%PDF-1.4 test")
+    rows = admin_api.post(url, {"file": pdf}, format="multipart").json()
+    assert [row["pdf_name"] for row in rows] == ["", "Order.pdf"]
+    fake = SimpleUploadedFile("a.pdf", b"no")
+    assert admin_api.post(url, {"file": fake}, format="multipart").status_code == 400
+
+    def as_(*codes, company=kuwait):
+        api = APIClient()
+        api.force_authenticate(make_user((make_role("-".join(codes)[:30], *codes), company, None)))
+        return api
+
+    viewer, maker = as_("sales.invoice.view"), as_("sales.invoice.view", "sales.invoice.create")
+    assert len(viewer.get(url).json()) == 2
+    assert viewer.post(url, {"image": picture()}, format="multipart").status_code == 403
+    assert viewer.delete(f"{url}{rows[0]['id']}/").status_code == 403
+    assert as_("sales.delivery.view").get(url).status_code == 403
+    assert len(maker.post(url, {"image": picture()}, format="multipart").json()) == 3
+
+    # The files stay with their own document, and leave with it.
+    other = admin_api.post(INV, payload, format="json").json()
+    assert admin_api.get(f"{INV}{other['id']}/attachments/").json() == []
+    wrong = f"{INV}{other['id']}/attachments/{rows[0]['id']}/"
+    assert admin_api.delete(wrong).status_code == 404
+    first, second, _third = (row.file.name for row in Attachment.objects.all())
+    assert len(admin_api.delete(f"{url}{rows[0]['id']}/").json()) == 2
+    assert not default_storage.exists(first) and default_storage.exists(second)
+    with django_capture_on_commit_callbacks(execute=True):
+        Invoice.objects.get(pk=invoice["id"]).delete()
+    assert not Attachment.objects.exists() and not default_storage.exists(second)
+
+
 def test_one_line_can_come_from_two_stores(
     admin_api, kuwait, stocked, warehouses, showroom1, customer, downlight
 ):

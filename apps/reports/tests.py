@@ -268,6 +268,38 @@ def test_sales_and_stock_reports(admin_api, kuwait, booked, customer):
     assert targets["unassigned"] == "100.000" and targets["rows"] == []
 
 
+def test_shops_have_a_monthly_target(
+    kuwait, admin_api, booked, showroom1, showroom2, make_role, make_user
+):
+    """This system's invoices and the previous one's sales of the month count towards it."""
+    from rest_framework.test import APIClient
+
+    from apps.reports.models import LegacyDocument
+
+    today = timezone.localdate()
+    for shop, target in ((showroom1, "400"), (showroom2, "50")):
+        done = admin_api.patch(
+            f"/api/v1/organization/branches/{shop.id}/", {"monthly_target": target}, format="json"
+        )
+        assert done.status_code == 200, done.json()
+    LegacyDocument.objects.create(
+        company=kuwait, kind="sale", number="1", date=today, warehouse="sr1", total="60"
+    )
+    asked = {"company": kuwait.id, "year": today.year, "month": today.month}
+    shops = admin_api.get(f"{REPORTS}sales-targets/", asked).json()["shops"]
+    assert [(s["name"], s["sold"], s["target"], s["percent"], s["invoices"]) for s in shops] == [
+        ("Showroom 1", "160.000", "400.000", "40.0", 2),
+        ("Showroom 2", "0.000", "50.000", "0.0", 0),
+    ]
+    # A shop sees its own target only.
+    own = APIClient()
+    own.force_authenticate(
+        make_user((make_role("shop", "reports.dashboard.view"), kuwait, showroom2))
+    )
+    shops = own.get(f"{REPORTS}sales-targets/", asked).json()["shops"]
+    assert [s["name"] for s in shops] == ["Showroom 2"]
+
+
 def test_customer_group_discount_shows_on_the_customer(admin_api, kuwait, customer):
     group = admin_api.post(
         "/api/v1/partners/customer-groups/",

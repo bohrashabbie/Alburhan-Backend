@@ -770,6 +770,11 @@ def test_stores_and_today_for_the_toolbar(admin_api, shift, register, downlight)
     today = admin_api.get(f"{REG}{register.id}/today/").json()
     # 9.000 sold, goods cost 2 × 2.000 → 5.000 profit
     assert (today["sales_count"], today["sales_total"], today["profit"]) == (1, "9.000", "5.000")
+    assert today["month_target"] is None
+    register.branch.monthly_target = 90
+    register.branch.save()
+    today = admin_api.get(f"{REG}{register.id}/today/").json()
+    assert today["month_target"] == "90.000" and Decimal(today["month_total"]) > 0
 
 
 def test_goods_no_store_has_go_below_zero_in_the_chosen_store(

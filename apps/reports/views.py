@@ -27,6 +27,7 @@ from .services import (
     product_movement,
     profit_and_loss,
     sales_targets,
+    shop_targets,
     trade_calendar,
     vat_return,
     warehouse_stock,
@@ -341,7 +342,17 @@ class SalesTargetsView(ReportView):
     def get(self, request):
         company = _company_for(request, "reports.dashboard.view", any_branch=True)
         year, month = _year_month(request, month_required=True)
-        return Response(sales_targets(company, year, month))
+        user = request.user
+        shops = None
+        if not user.is_superuser:
+            companies, branches = user.permission_scope("reports.dashboard.view")
+            shops = None if company.pk in companies else list(branches)
+        return Response(
+            {
+                **sales_targets(company, year, month),
+                "shops": shop_targets(company, year, month, shops),
+            }
+        )
 
 
 class LegacyDocumentsView(ReportView):

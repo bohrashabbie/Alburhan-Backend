@@ -480,6 +480,20 @@ def today_summary(register: Register) -> dict:
         "sales_count": sales.count(),
         "sales_total": _money(totals["total"] or ZERO, decimals),
         "profit": _money(subtotal + cost, decimals),  # issue moves are negative
+        **_shop_target(register, today, decimals),
+    }
+
+
+def _shop_target(register: Register, today, decimals: int) -> dict:
+    """The shop's target of the month and what it sold so far, once a target is set."""
+    from apps.reports.services import month_of, shop_month
+
+    branch = register.branch
+    if branch is None or not branch.monthly_target:
+        return {"month_target": None, "month_total": None}
+    return {
+        "month_target": _money(branch.monthly_target, decimals),
+        "month_total": _money(shop_month(branch, *month_of(today))[0], decimals),
     }
 
 

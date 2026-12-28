@@ -11,6 +11,7 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.attachments import AttachmentsMixin
 from apps.core.permissions import OPEN, ErpPermission
 from apps.core.viewsets import (
     AuditedViewSetMixin,
@@ -176,7 +177,7 @@ class EntryFilter(django_filters.FilterSet):
         fields = ["company", "journal", "status", "currency", "source_type"]
 
 
-class JournalEntryViewSet(CompanyScopedModelViewSet):
+class JournalEntryViewSet(AttachmentsMixin, CompanyScopedModelViewSet):
     queryset = JournalEntry.objects.select_related(
         "journal", "company", "reversed_by"
     ).prefetch_related(

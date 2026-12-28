@@ -62,10 +62,12 @@ class BranchSerializer(AutoCodeMixin, serializers.ModelSerializer):
             "address",
             "phone",
             "email",
+            "monthly_target",
             "is_active",
             *AUDIT_FIELDS,
         ]
         read_only_fields = AUDIT_FIELDS
+        extra_kwargs = {"monthly_target": {"min_value": 0}}
 
 
 class WarehouseSerializer(AutoCodeMixin, serializers.ModelSerializer):

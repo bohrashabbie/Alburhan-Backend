@@ -47,3 +47,7 @@ class CompanyScopedModel(AuditedModel):
 
     class Meta:
         abstract = True
+
+
+# The one real table of this app; imported here so Django finds it.
+from .attachments import Attachment  # noqa: E402, F401

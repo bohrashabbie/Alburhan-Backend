@@ -12,7 +12,7 @@ from django.utils import timezone
 from apps.accounting.models import Account, AccountType, Journal, JournalEntry, JournalLine
 from apps.core.fields import round_money
 from apps.inventory.models import ProductCost
-from apps.organization.models import Company
+from apps.organization.models import Branch, Company
 from apps.organization.services import currency_decimals
 from apps.purchasing.models import PurchaseOrder, SupplierInvoice
 from apps.sales.models import CreditNote, Invoice, InvoiceLine
@@ -1308,6 +1308,63 @@ def warehouse_stock(company: Company, hidden=()) -> dict:
         "rows": rows,
         "total_value": money(sum((Decimal(r["value"]) for r in rows), ZERO)),
     }
+
+
+def shop_month(branch, start: date, end: date) -> tuple[Decimal, int]:
+    """What one shop sold between two days, as the dashboard counts it: its invoices here and
+    the previous system's sales of that time. (amount, number of invoices)"""
+    from apps.organization.models import Warehouse
+
+    from .models import LegacyDocument
+
+    here = (
+        _sales(branch.company)
+        .filter(branch=branch, date__gte=start, date__lte=end)
+        .aggregate(amount=Sum(BASE, default=ZERO), count=Count("id"))
+    )
+    match = Q(pk__in=[])
+    for name in Warehouse.objects.filter(branch=branch).values_list("name", flat=True):
+        match |= Q(warehouse__iexact=name)
+    before = (
+        LegacyDocument.objects.filter(
+            match, company=branch.company, kind="sale", date__gte=start, date__lte=end
+        )
+        .exclude(status__iexact="Sample invoice")
+        .aggregate(amount=Sum("total", default=ZERO), count=Count("id"))
+    )
+    return here["amount"] + before["amount"], here["count"] + before["count"]
+
+
+def month_of(day: date) -> tuple[date, date]:
+    import calendar
+
+    last = calendar.monthrange(day.year, day.month)[1]
+    return day.replace(day=1), day.replace(day=last)
+
+
+def shop_targets(company: Company, year: int, month: int, branch_ids=None) -> list[dict]:
+    """Each shop with a target: what it sold in the month against it. `branch_ids` limits the
+    shops to those the viewer works in (None = all)."""
+    money = _money(company)
+    start, end = month_of(date(year, month, 1))
+    shops = Branch.objects.filter(company=company, is_active=True, monthly_target__gt=0)
+    if branch_ids is not None:
+        shops = shops.filter(pk__in=branch_ids)
+    rows = []
+    for shop in shops.select_related("company").order_by("name"):
+        amount, count = shop_month(shop, start, end)
+        rows.append(
+            {
+                "branch": shop.pk,
+                "name": shop.name,
+                "name_ar": shop.name_ar,
+                "target": money(shop.monthly_target),
+                "sold": money(amount),
+                "invoices": count,
+                "percent": str(round(amount / shop.monthly_target * 100, 1)),
+            }
+        )
+    return rows
 
 
 def sales_targets(company: Company, year: int, month: int) -> dict:

@@ -15,6 +15,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.access.services import is_company_admin
+from apps.core.attachments import AttachmentsMixin
 from apps.core.images import ImageUploadSerializer, check_pdf
 from apps.core.permissions import ErpPermission
 from apps.core.viewsets import (
@@ -528,7 +529,7 @@ class InvoiceFilter(DateRangeFilter):
         )
 
 
-class InvoiceViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
+class InvoiceViewSet(AttachmentsMixin, ReserveOnSaveMixin, BranchDocumentViewSet):
     queryset = Invoice.objects.select_related(
         "customer",
         "branch",
@@ -1012,7 +1013,7 @@ class DeliveryFilter(django_filters.FilterSet):
         fields = ["company", "invoice", "warehouse", "status", "schedule_status"]
 
 
-class DeliveryViewSet(CompanyScopedModelViewSet):
+class DeliveryViewSet(AttachmentsMixin, CompanyScopedModelViewSet):
     queryset = DeliveryNote.objects.select_related(
         "invoice",
         "invoice__customer",
@@ -1085,7 +1086,7 @@ class DeliveryViewSet(CompanyScopedModelViewSet):
 LOOSE_ID_BASE = 1_000_000_000
 
 
-class LooseDeliveryViewSet(CompanyScopedModelViewSet):
+class LooseDeliveryViewSet(AttachmentsMixin, CompanyScopedModelViewSet):
     """Delivery notes written without an invoice (the previous system's "New delivery note (no
     invoice)"). A paper for the driver and the customer: nothing is booked."""
 
@@ -1364,7 +1365,7 @@ class ReceiptFilter(DateRangeFilter):
         fields = ["company", "branch", "customer", "status", "method", "journal"]
 
 
-class ReceiptViewSet(BranchDocumentViewSet):
+class ReceiptViewSet(AttachmentsMixin, BranchDocumentViewSet):
     queryset = Receipt.objects.select_related(
         "customer", "branch", "journal", "journal_entry"
     ).prefetch_related(
@@ -1399,7 +1400,7 @@ class CreditNoteFilter(DateRangeFilter):
         fields = ["company", "branch", "customer", "status", "invoice"]
 
 
-class CreditNoteViewSet(BranchDocumentViewSet):
+class CreditNoteViewSet(AttachmentsMixin, BranchDocumentViewSet):
     queryset = CreditNote.objects.select_related(
         "customer", "branch", "invoice", "warehouse", "journal_entry"
     ).prefetch_related(

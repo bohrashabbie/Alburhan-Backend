@@ -7,6 +7,7 @@ from rest_framework.exceptions import NotFound, PermissionDenied, ValidationErro
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.core.attachments import AttachmentsMixin
 from apps.core.permissions import ErpPermission
 from apps.core.viewsets import CompanyScopedModelViewSet
 from apps.partners.models import Supplier
@@ -77,7 +78,7 @@ class OrderFilter(DateRangeFilter):
         )
 
 
-class PurchaseOrderViewSet(PurchaseDocumentViewSet):
+class PurchaseOrderViewSet(AttachmentsMixin, PurchaseDocumentViewSet):
     queryset = PurchaseOrder.objects.select_related(
         "supplier", "branch", "warehouse"
     ).prefetch_related(
@@ -169,7 +170,7 @@ class PurchaseOrderViewSet(PurchaseDocumentViewSet):
         return Response(billable_lines(self.get_object()))
 
 
-class GoodsReceiptViewSet(PurchaseDocumentViewSet):
+class GoodsReceiptViewSet(AttachmentsMixin, PurchaseDocumentViewSet):
     queryset = GoodsReceipt.objects.select_related(
         "order", "order__supplier", "warehouse", "journal_entry"
     ).prefetch_related(
@@ -215,7 +216,7 @@ class BillFilter(DateRangeFilter):
         )
 
 
-class SupplierInvoiceViewSet(PurchaseDocumentViewSet):
+class SupplierInvoiceViewSet(AttachmentsMixin, PurchaseDocumentViewSet):
     queryset = SupplierInvoice.objects.select_related(
         "supplier", "order", "journal_entry"
     ).prefetch_related(
@@ -259,7 +260,7 @@ class ReturnFilter(DateRangeFilter):
         fields = ["company", "supplier", "warehouse", "status", "invoice"]
 
 
-class PurchaseReturnViewSet(PurchaseDocumentViewSet):
+class PurchaseReturnViewSet(AttachmentsMixin, PurchaseDocumentViewSet):
     queryset = PurchaseReturn.objects.select_related(
         "supplier", "warehouse", "invoice", "journal_entry"
     ).prefetch_related(
@@ -289,7 +290,7 @@ class PaymentFilter(DateRangeFilter):
         fields = ["company", "supplier", "status", "method", "journal"]
 
 
-class SupplierPaymentViewSet(PurchaseDocumentViewSet):
+class SupplierPaymentViewSet(AttachmentsMixin, PurchaseDocumentViewSet):
     queryset = SupplierPayment.objects.select_related(
         "supplier", "journal", "journal_entry"
     ).prefetch_related(

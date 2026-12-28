@@ -6,6 +6,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
+from apps.core.attachments import AttachmentsMixin
 from apps.core.viewsets import CompanyScopedModelViewSet
 from apps.sales.serializers import InvoiceSerializer, QuotationSerializer
 
@@ -38,7 +39,7 @@ class ProjectFilter(django_filters.FilterSet):
         return queryset.filter(status__in=live) if value else queryset.exclude(status__in=live)
 
 
-class ProjectViewSet(CompanyScopedModelViewSet):
+class ProjectViewSet(AttachmentsMixin, CompanyScopedModelViewSet):
     queryset = Project.objects.select_related("customer", "branch", "manager").prefetch_related(
         Prefetch("boq", queryset=BOQLine.objects.select_related("product", "product__uom"))
     )
@@ -146,7 +147,7 @@ class IssueFilter(django_filters.FilterSet):
         fields = ["company", "project", "warehouse", "status"]
 
 
-class MaterialIssueViewSet(CompanyScopedModelViewSet):
+class MaterialIssueViewSet(AttachmentsMixin, CompanyScopedModelViewSet):
     queryset = MaterialIssue.objects.select_related(
         "project", "project__customer", "warehouse", "journal_entry"
     ).prefetch_related(

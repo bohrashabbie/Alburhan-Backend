@@ -24,6 +24,8 @@ OPEN = "__open__"
 def required_permission(view) -> str | None:
     """The permission code the current action needs, OPEN, or None when undeclared (deny)."""
     action = getattr(view, "action", None)
+    if action in ("attachments", "add_attachment", "remove_attachment"):
+        return view.attachment_permission()
     explicit = getattr(view, "action_permissions", {})
     if action in explicit:
         return explicit[action]

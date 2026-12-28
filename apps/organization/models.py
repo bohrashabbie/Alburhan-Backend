@@ -11,7 +11,7 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.utils.translation import gettext_lazy as _
 
-from apps.core.fields import RateField
+from apps.core.fields import MoneyField, RateField
 from apps.core.models import AuditedModel
 
 
@@ -103,6 +103,9 @@ class Branch(AuditedModel):
     address = models.TextField(blank=True)
     phone = models.CharField(max_length=32, blank=True)
     email = models.EmailField(blank=True)
+    monthly_target = MoneyField(
+        default=0, db_default=0, help_text=_("What this shop aims to sell each month. 0 = none.")
+    )
     is_active = models.BooleanField(default=True)
 
     class Meta:

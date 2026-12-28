@@ -8,6 +8,7 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 
+from apps.core.attachments import AttachmentsMixin
 from apps.core.viewsets import CompanyScopedModelViewSet
 from apps.organization.models import Company
 from apps.sales.serializers import InvoiceSerializer
@@ -83,7 +84,7 @@ class WorkOrderFilter(django_filters.FilterSet):
         return queryset.filter(waiting) if value else queryset.exclude(waiting)
 
 
-class WorkOrderViewSet(CompanyScopedModelViewSet):
+class WorkOrderViewSet(AttachmentsMixin, CompanyScopedModelViewSet):
     queryset = WorkOrder.objects.select_related(
         "customer",
         "branch",
