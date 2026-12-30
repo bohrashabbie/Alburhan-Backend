@@ -272,6 +272,7 @@ def test_shops_have_a_monthly_target(
     kuwait, admin_api, booked, showroom1, showroom2, make_role, make_user
 ):
     """This system's invoices and the previous one's sales of the month count towards it."""
+    from django.core.cache import cache
     from rest_framework.test import APIClient
 
     from apps.reports.models import LegacyDocument
@@ -308,6 +309,18 @@ def test_shops_have_a_monthly_target(
         ("Showroom 2", "0.000", "50.000", "0.0", 0),
     ]
     assert (shops[0]["gross"], shops[0]["returned"]) == ("160.000", "40.000")
+    # The dashboard leads with the same figure, sales less returns, for one shop and for all.
+    cache.clear()
+    asked_shop = {"company": kuwait.id, "branch": showroom1.id}
+    for params, targets in ((asked_shop, 1), ({"company": kuwait.id}, 2)):
+        sales = admin_api.get(f"{REPORTS}dashboard/", params).json()["sales"]
+        assert (sales["month"], sales["month_gross"], sales["month_returned"]) == (
+            "120.000",
+            "160.000",
+            "40.000",
+        )
+        assert sales["month_count"] == 2 and len(sales["targets"]) == targets
+        assert (sales["targets"][0]["sold"], sales["targets"][0]["percent"]) == ("120.000", "30.0")
     # A shop sees its own target only.
     own = APIClient()
     own.force_authenticate(

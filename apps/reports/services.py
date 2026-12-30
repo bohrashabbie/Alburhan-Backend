@@ -51,7 +51,7 @@ def _posted_lines(company: Company):
 
 def _old_by_day(company: Company, since: date, until: date, branch_ids=None) -> dict:
     """What the previous system recorded from `since` to `until`, day by day:
-    {"sale" | "sale_return" | "purchase" | "cost": {date: amount}}. The dashboard adds these to
+    {"sale" | "sale_return" | "purchase" | "cost" | "invoices": {date: amount}}. The dashboard adds these to
     this system's own figures, so "this month" and "this year" cover the time before the move.
     `cost` is what the goods sold (less the goods returned) cost, at today's cost of each.
     The old records only change when an administrator corrects one, so this is kept an hour."""
@@ -61,7 +61,7 @@ def _old_by_day(company: Company, since: date, until: date, branch_ids=None) -> 
 
     from .models import LegacyDocument
 
-    key = f"old-by-day2:{company.pk}:{since}:{until}:{','.join(map(str, sorted(branch_ids or [])))}"
+    key = f"old-by-day3:{company.pk}:{since}:{until}:{','.join(map(str, sorted(branch_ids or [])))}"
     cached = cache.get(key)
     if cached is not None:
         return cached
@@ -96,13 +96,15 @@ def _old_by_day(company: Company, since: date, until: date, branch_ids=None) -> 
             .iterator()
         }
     )
-    out: dict = {"sale": {}, "sale_return": {}, "purchase": {}, "cost": {}}
+    out: dict = {"sale": {}, "sale_return": {}, "purchase": {}, "cost": {}, "invoices": {}}
     for kind, day, total, details in docs.values_list(
         "kind", "date", "total", "details"
     ).iterator():
         out[kind][day] = out[kind].get(day, ZERO) + (total or ZERO)
         if kind == "purchase":
             continue
+        if kind == "sale":
+            out["invoices"][day] = out["invoices"].get(day, 0) + 1
         sign = 1 if kind == "sale" else -1
         for line in (details or {}).get("lines") or []:
             try:
@@ -130,27 +132,43 @@ def _sales(company: Company):
 
 
 def dashboard(company: Company, today: date | None = None, branch_ids=None) -> dict:
+    """The home page. `sales.month` is what was sold this month less what customers returned in
+    it, the figure a shop's target is measured by; `month_gross` and `month_returned` are its
+    two parts."""
     today = today or timezone.localdate()
     money = _money(company)
     month_start = today.replace(day=1)
     prev_month_end = month_start - timedelta(days=1)
     prev_month_start = prev_month_end.replace(day=1)
     invoices = _sales(company)
+    returns = CreditNote.objects.filter(company=company, status=CreditNote.Status.POSTED)
     if branch_ids:
         invoices = invoices.filter(branch_id__in=branch_ids)
+        returns = returns.filter(branch_id__in=branch_ids)
 
     def booked(start, end):
         window = invoices.filter(date__gte=start, date__lte=end)
         return window.aggregate(amount=Sum(BASE, default=ZERO))["amount"] or ZERO, window.count()
 
+    def given_back(start, end):
+        window = returns.filter(date__gte=start, date__lte=end)
+        return window.aggregate(amount=Sum(BASE, default=ZERO))["amount"] + _old_sum(
+            old["sale_return"], start, end
+        )
+
     today_amount, today_count = booked(today, today)
-    month_amount, month_count = booked(month_start, today)
+    month_gross, month_count = booked(month_start, today)
     prev_amount, _ = booked(prev_month_start, prev_month_end)
     # The month the move happened in, and the one before, are partly in the previous system.
-    old_sales = _old_by_day(company, prev_month_start, today, branch_ids)["sale"]
+    old = _old_by_day(company, prev_month_start, today, branch_ids)
+    old_sales = old["sale"]
     today_amount += _old_sum(old_sales, today, today)
-    month_amount += _old_sum(old_sales, month_start, today)
+    month_gross += _old_sum(old_sales, month_start, today)
+    month_count += int(_old_sum(old["invoices"], month_start, today))
+    month_returned = given_back(month_start, today)
+    month_amount = month_gross - month_returned
     prev_amount += _old_sum(old_sales, prev_month_start, prev_month_end)
+    prev_amount -= given_back(prev_month_start, prev_month_end)
     series_start = today - timedelta(days=29)
     daily = {
         row["date"].isoformat(): row["amount"]
@@ -225,7 +243,7 @@ def dashboard(company: Company, today: date | None = None, branch_ids=None) -> d
     open_orders = PurchaseOrder.objects.filter(company=company, status__in=("sent", "partial"))
     po_value = ExpressionWrapper(F("total") * F("exchange_rate"), output_field=AMOUNT)
     change = (
-        str(round((month_amount - prev_amount) / prev_amount * 100, 1)) if prev_amount else None
+        str(round((month_amount - prev_amount) / prev_amount * 100, 1)) if prev_amount > 0 else None
     )
     return {
         "currency": company.currency_id,
@@ -234,12 +252,15 @@ def dashboard(company: Company, today: date | None = None, branch_ids=None) -> d
             "today": money(today_amount),
             "today_count": today_count,
             "month": money(month_amount),
+            "month_gross": money(month_gross),
+            "month_returned": money(month_returned),
             "month_count": month_count,
             "previous_month": money(prev_amount),
             "change_percent": change,
             "series": sales_series,
             "by_branch": by_branch,
             "top_products": top_products,
+            "targets": shop_targets(company, today.year, today.month, branch_ids or None),
         },
         "receivables": {
             "total": money(receivable),
