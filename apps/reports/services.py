@@ -9,7 +9,14 @@ from django.db.models import Count, DecimalField, ExpressionWrapper, F, Max, Q, 
 from django.db.models.functions import TruncMonth
 from django.utils import timezone
 
-from apps.accounting.models import Account, AccountType, Journal, JournalEntry, JournalLine
+from apps.accounting.models import (
+    Account,
+    AccountingSettings,
+    AccountType,
+    Journal,
+    JournalEntry,
+    JournalLine,
+)
 from apps.core.fields import round_money
 from apps.inventory.models import ProductCost
 from apps.organization.models import Branch, Company
@@ -131,7 +138,9 @@ def _sales(company: Company):
     )
 
 
-def dashboard(company: Company, today: date | None = None, branch_ids=None) -> dict:
+def dashboard(
+    company: Company, today: date | None = None, branch_ids=None, show_profit=True
+) -> dict:
     """The home page. `sales.month` is what was sold this month less what customers returned in
     it, the figure a shop's target is measured by; `month_gross` and `month_returned` are its
     two parts."""
@@ -298,7 +307,7 @@ def dashboard(company: Company, today: date | None = None, branch_ids=None) -> d
             "open": open_orders.count(),
             "value": money(open_orders.aggregate(v=Sum(po_value, default=ZERO))["v"]),
         },
-        **business_overview(company, today, branch_ids),
+        **business_overview(company, today, branch_ids, show_profit),
     }
 
 
@@ -311,10 +320,11 @@ def _month_starts(today: date, count: int) -> list[date]:
     return months[::-1]
 
 
-def business_overview(company: Company, today: date, branch_ids=None) -> dict:
+def business_overview(company: Company, today: date, branch_ids=None, show_profit=True) -> dict:
     """The figures staff know from their previous system's home page: totals for today, the
     last 7 days, the month and the year; money in and out by month; bought against sold through
-    the year; the latest documents; and the best sellers."""
+    the year; the latest documents; and the best sellers. Profit and expense are for those who
+    may see the accounts (`show_profit`); others get zeros, and the page hides the boxes."""
     from apps.sales.models import Quotation, Receipt
 
     money = _money(company)
@@ -347,13 +357,23 @@ def business_overview(company: Company, today: date, branch_ids=None) -> dict:
     returned = by_period(returns, BASE)
     bought = by_period(bills, BASE)
     lines = _posted_lines(company)
+    # Correcting a stock quantity is not money spent or earned, so profit leaves it out. The
+    # accounts themselves keep it.
+    trading = lines.exclude(
+        account__in=AccountingSettings.objects.filter(
+            company=company, inventory_adjustment__isnull=False
+        ).values("inventory_adjustment"),
+        entry__source_type__startswith="inventory.",
+    )
+    if branch_ids:
+        trading = trading.filter(branch_id__in=branch_ids)
     income = by_period(
-        lines.filter(account__account_type=AccountType.INCOME),
+        trading.filter(account__account_type=AccountType.INCOME),
         F("credit_base") - F("debit_base"),
         "entry__date",
     )
     expense = by_period(
-        lines.filter(account__account_type=AccountType.EXPENSE),
+        trading.filter(account__account_type=AccountType.EXPENSE),
         F("debit_base") - F("credit_base"),
         "entry__date",
     )
@@ -375,6 +395,8 @@ def business_overview(company: Company, today: date, branch_ids=None) -> dict:
                 + old_in("sale", key)
                 - old_in("sale_return", key)
                 - old_in("cost", key)
+                if show_profit
+                else ZERO
             ),
         }
         for key in starts
@@ -486,12 +508,13 @@ def business_overview(company: Company, today: date, branch_ids=None) -> dict:
         ]
 
     return {
+        "show_profit": show_profit,
         "periods": periods,
         "cash_flow": cash_flow,
         "month_mix": {
             "purchase": periods["month"]["purchase"],
             "revenue": periods["month"]["sale"],
-            "expense": money(expense["month"]),
+            "expense": money(expense["month"] if show_profit else ZERO),
         },
         "yearly": yearly,
         "recent": recent,

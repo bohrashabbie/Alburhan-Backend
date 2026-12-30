@@ -87,7 +87,9 @@ class DashboardView(ReportView):
         chosen = request.query_params.get("branch")
         if chosen:
             scope = [int(chosen)] if scope is None or int(chosen) in scope else scope
-        return Response(dashboard(company, branch_ids=scope))
+        # What the company earns and spends is for the office: those who may see the accounts.
+        office = user.has_erp_permission("accounting.report.view", company_id=company.pk)
+        return Response(dashboard(company, branch_ids=scope, show_profit=office))
 
 
 class ProfitAndLossView(ReportView):

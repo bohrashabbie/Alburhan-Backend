@@ -3,6 +3,7 @@ from decimal import Decimal
 import pytest
 from django.utils import timezone
 
+from apps.accounting.models import AccountingSettings, Journal, JournalEntry
 from apps.accounting.setup import set_up_company
 from apps.catalog.models import Product, ProductCategory, UnitOfMeasure
 from apps.inventory.models import StockMove, StockStatus
@@ -137,6 +138,37 @@ def test_dashboard_figures(admin_api, kuwait, booked):
     assert body["recent"]["sales"][0]["party"] and body["recent"]["sales"][0]["number"]
     assert body["best_sellers"]["year_quantity"][0]["sku"] == "MS-DL-10W"
     assert body["best_sellers"]["year_amount"][0]["amount"] == "100.000"
+
+
+def test_dashboard_profit_leaves_out_stock_corrections_and_is_for_the_office(
+    api, make_role, make_user, admin_api, kuwait, booked, showroom1, showroom2
+):
+    before = admin_api.get(f"{REPORTS}dashboard/", {"company": kuwait.id}).json()
+    assert before["show_profit"] and before["periods"]["month"]["profit"] == "70.000"
+    accounts = AccountingSettings.objects.get(company=kuwait)
+    entry = JournalEntry.objects.create(
+        company=kuwait,
+        journal=Journal.objects.filter(company=kuwait).first(),
+        date=timezone.localdate(),
+        currency_id="KWD",
+        status=JournalEntry.Status.POSTED,
+        source_type="inventory.stockadjustment",
+    )
+    for account, side in ((accounts.inventory_adjustment, "debit"), (accounts.inventory, "credit")):
+        entry.lines.create(account=account, **{side: 5000, f"{side}_base": 5000})
+    after = admin_api.get(f"{REPORTS}dashboard/", {"company": kuwait.id}).json()
+    assert after["periods"] == before["periods"] and after["month_mix"] == before["month_mix"]
+    # One branch chosen: its own part only.
+    params = {"company": kuwait.id, "branch": showroom2.id}
+    assert admin_api.get(f"{REPORTS}dashboard/", params).json()["month_mix"]["expense"] == "0.000"
+    # Without the accounts permission there is no profit or expense, for a shop or company-wide.
+    seller = make_role("seller", "reports.dashboard.view")
+    for branch in (showroom1, None):
+        api.force_authenticate(make_user((seller, kuwait, branch)))
+        body = api.get(f"{REPORTS}dashboard/", {"company": kuwait.id}).json()
+        assert not body["show_profit"] and body["month_mix"]["expense"] == "0.000"
+        assert {p["profit"] for p in body["periods"].values()} == {"0.000"}
+        assert body["periods"]["month"]["sale"] == "100.000"
 
 
 def test_profit_and_loss_and_balance_sheet(admin_api, kuwait, booked):
