@@ -3,6 +3,7 @@ from apps.access.catalog import PermissionDef, crud
 PERMISSIONS = [
     *crud("sales.quotation", "quotations"),
     PermissionDef("sales.quotation.freeze", "Hold stock for a quotation (frozen stock)"),
+    PermissionDef("sales.quotation.convert", "Turn a quotation into an invoice"),
     *crud("sales.invoice", "invoices"),
     PermissionDef("sales.invoice.post", "Post invoices"),
     PermissionDef("sales.invoice.cancel", "Cancel posted invoices"),

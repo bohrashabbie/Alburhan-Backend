@@ -28,7 +28,12 @@ def required_permission(view) -> str | None:
         return view.attachment_permission()
     explicit = getattr(view, "action_permissions", {})
     if action in explicit:
-        return explicit[action]
+        code = explicit[action]
+        if isinstance(code, tuple):  # any one of these is enough: the first the user holds
+            user = view.request.user
+            held = (one for one in code if user.is_authenticated and user.has_erp_permission(one))
+            return next(held, code[-1])
+        return code
     if action is None:  # OPTIONS / metadata requests
         return OPEN
     resource = getattr(view, "permission_resource", None)

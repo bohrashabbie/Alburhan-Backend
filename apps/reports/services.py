@@ -1310,9 +1310,10 @@ def warehouse_stock(company: Company, hidden=()) -> dict:
     }
 
 
-def shop_month(branch, start: date, end: date) -> tuple[Decimal, int]:
-    """What one shop sold between two days, as the dashboard counts it: its invoices here and
-    the previous system's sales of that time. (amount, number of invoices)"""
+def shop_month(branch, start: date, end: date) -> dict:
+    """What one shop sold between two days, here and in the previous system, and what customers
+    returned to it in that time: {"gross", "returned", "sold": gross less returned, "invoices"}.
+    A return counts on the day it was taken back, whenever the goods were sold."""
     from apps.organization.models import Warehouse
 
     from .models import LegacyDocument
@@ -1325,14 +1326,23 @@ def shop_month(branch, start: date, end: date) -> tuple[Decimal, int]:
     match = Q(pk__in=[])
     for name in Warehouse.objects.filter(branch=branch).values_list("name", flat=True):
         match |= Q(warehouse__iexact=name)
-    before = (
-        LegacyDocument.objects.filter(
-            match, company=branch.company, kind="sale", date__gte=start, date__lte=end
-        )
-        .exclude(status__iexact="Sample invoice")
-        .aggregate(amount=Sum("total", default=ZERO), count=Count("id"))
+    old = LegacyDocument.objects.filter(
+        match, company=branch.company, date__gte=start, date__lte=end
+    ).exclude(status__iexact="Sample invoice")
+    before = old.filter(kind="sale").aggregate(amount=Sum("total", default=ZERO), count=Count("id"))
+    returned = (
+        CreditNote.objects.filter(
+            branch=branch, status=CreditNote.Status.POSTED, date__gte=start, date__lte=end
+        ).aggregate(amount=Sum(BASE, default=ZERO))["amount"]
+        + old.filter(kind="sale_return").aggregate(amount=Sum("total", default=ZERO))["amount"]
     )
-    return here["amount"] + before["amount"], here["count"] + before["count"]
+    gross = here["amount"] + before["amount"]
+    return {
+        "gross": gross,
+        "returned": returned,
+        "sold": gross - returned,
+        "invoices": here["count"] + before["count"],
+    }
 
 
 def month_of(day: date) -> tuple[date, date]:
@@ -1352,16 +1362,18 @@ def shop_targets(company: Company, year: int, month: int, branch_ids=None) -> li
         shops = shops.filter(pk__in=branch_ids)
     rows = []
     for shop in shops.select_related("company").order_by("name"):
-        amount, count = shop_month(shop, start, end)
+        month_of_shop = shop_month(shop, start, end)
         rows.append(
             {
                 "branch": shop.pk,
                 "name": shop.name,
                 "name_ar": shop.name_ar,
                 "target": money(shop.monthly_target),
-                "sold": money(amount),
-                "invoices": count,
-                "percent": str(round(amount / shop.monthly_target * 100, 1)),
+                "gross": money(month_of_shop["gross"]),
+                "returned": money(month_of_shop["returned"]),
+                "sold": money(month_of_shop["sold"]),
+                "invoices": month_of_shop["invoices"],
+                "percent": str(round(month_of_shop["sold"] / shop.monthly_target * 100, 1)),
             }
         )
     return rows

@@ -11,7 +11,7 @@ from apps.partners.models import Customer, Supplier
 from apps.purchasing.models import SupplierInvoice, SupplierInvoiceLine
 from apps.purchasing.services import post_supplier_invoice
 from apps.purchasing.services import recompute as recompute_purchase
-from apps.sales.models import Invoice, InvoiceLine
+from apps.sales.models import CreditNote, Invoice, InvoiceLine
 from apps.sales.services import post_invoice, recompute
 
 pytestmark = pytest.mark.django_db
@@ -285,12 +285,29 @@ def test_shops_have_a_monthly_target(
     LegacyDocument.objects.create(
         company=kuwait, kind="sale", number="1", date=today, warehouse="sr1", total="60"
     )
+    # Returns come off: one of the previous system's, one here; a draft return does not count.
+    LegacyDocument.objects.create(
+        company=kuwait, kind="sale_return", number="2", date=today, warehouse="SR1", total="10"
+    )
+    for status, subtotal in (("posted", "30"), ("draft", "7")):
+        CreditNote.objects.create(
+            company=kuwait,
+            date=today,
+            branch=showroom1,
+            customer=booked.customer,
+            currency_id="KWD",
+            invoice=booked,
+            status=status,
+            subtotal=subtotal,
+            total=subtotal,
+        )
     asked = {"company": kuwait.id, "year": today.year, "month": today.month}
     shops = admin_api.get(f"{REPORTS}sales-targets/", asked).json()["shops"]
     assert [(s["name"], s["sold"], s["target"], s["percent"], s["invoices"]) for s in shops] == [
-        ("Showroom 1", "160.000", "400.000", "40.0", 2),
+        ("Showroom 1", "120.000", "400.000", "30.0", 2),
         ("Showroom 2", "0.000", "50.000", "0.0", 0),
     ]
+    assert (shops[0]["gross"], shops[0]["returned"]) == ("160.000", "40.000")
     # A shop sees its own target only.
     own = APIClient()
     own.force_authenticate(

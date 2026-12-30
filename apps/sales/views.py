@@ -175,7 +175,7 @@ class QuotationViewSet(ReserveOnSaveMixin, BranchDocumentViewSet):
     release_stock = staticmethod(release_quotation_stock)
     action_permissions = {
         "send": "sales.quotation.update",
-        "convert": "sales.invoice.create",
+        "convert": ("sales.invoice.create", "sales.quotation.convert"),
         "cancel": "sales.quotation.update",
         "freeze": "sales.quotation.freeze",
         "history": "sales.quotation.view",

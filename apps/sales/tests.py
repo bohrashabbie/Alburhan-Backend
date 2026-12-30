@@ -1998,3 +1998,33 @@ def test_an_outside_product_is_added_with_its_photo_while_quoting(
     assert plain.status_code == 201 and plain.json()["product"]["image_url"] is None
     bad = SimpleUploadedFile("a.jpg", b"no", content_type="image/jpeg")
     assert seller.post(url, {**body, "image": bad}, format="multipart").status_code == 400
+
+
+def test_a_shop_turns_its_own_quotation_into_an_invoice(
+    admin_api, kuwait, showroom1, showroom2, customer, downlight, make_role, make_user, books
+):
+    """The shops may not write invoices, but may convert a quotation and post what comes of it."""
+    from rest_framework.test import APIClient
+
+    def quote(branch):
+        return admin_api.post(
+            QT,
+            invoice_payload(kuwait, branch, customer, [line(downlight, "1", "5")]),
+            format="json",
+        ).json()
+
+    def shop(name, *codes):
+        api = APIClient()
+        view = ("sales.quotation.view", "sales.invoice.view")
+        api.force_authenticate(make_user((make_role(name, *view, *codes), kuwait, showroom1)))
+        return api
+
+    own, other = quote(showroom1), quote(showroom2)
+    assert shop("looks").post(f"{QT}{own['id']}/convert/").status_code == 403
+    api = shop("converts", "sales.quotation.convert", "sales.invoice.post")
+    assert api.post(f"{QT}{other['id']}/convert/").status_code == 404
+    made = api.post(f"{QT}{own['id']}/convert/")
+    assert made.status_code == 201, made.json()
+    assert api.post(f"{INV}{made.json()['id']}/post/").status_code == 200
+    payload = invoice_payload(kuwait, showroom1, customer, [line(downlight, "1", "5")])
+    assert api.post(INV, payload, format="json").status_code == 403

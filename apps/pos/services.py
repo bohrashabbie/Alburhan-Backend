@@ -490,10 +490,12 @@ def _shop_target(register: Register, today, decimals: int) -> dict:
 
     branch = register.branch
     if branch is None or not branch.monthly_target:
-        return {"month_target": None, "month_total": None}
+        return {"month_target": None, "month_total": None, "month_returned": None}
+    month = shop_month(branch, *month_of(today))
     return {
         "month_target": _money(branch.monthly_target, decimals),
-        "month_total": _money(shop_month(branch, *month_of(today))[0], decimals),
+        "month_total": _money(month["sold"], decimals),  # after returns
+        "month_returned": _money(month["returned"], decimals),
     }
 
 
