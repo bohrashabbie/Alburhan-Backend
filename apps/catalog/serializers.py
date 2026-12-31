@@ -142,6 +142,15 @@ class ProductSerializer(serializers.ModelSerializer):
     average_cost = serializers.DecimalField(
         max_digits=18, decimal_places=3, read_only=True, default=None
     )
+    # Sets `list_price`, the price in the default price list of ?company= (ProductViewSet).
+    selling_price = serializers.DecimalField(
+        max_digits=18,
+        decimal_places=6,
+        min_value=0,
+        write_only=True,
+        required=False,
+        allow_null=True,
+    )
 
     class Meta:
         model = Product
@@ -191,6 +200,7 @@ class ProductSerializer(serializers.ModelSerializer):
             "image_url",
             "stock_quantity",
             "list_price",
+            "selling_price",
             "average_cost",
             "is_active",
             "notes",

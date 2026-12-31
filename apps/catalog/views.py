@@ -1,6 +1,7 @@
 import csv
 from decimal import Decimal, InvalidOperation
 
+from django.db import transaction
 from django.db.models import Count, DecimalField, OuterRef, Subquery, Sum, Value
 from django.db.models.functions import Coalesce
 from django.http import HttpResponse
@@ -9,7 +10,7 @@ from django.utils.dateparse import parse_date
 from django.utils.text import slugify
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 
 from apps.core.csv_import import read_rows, run_import
@@ -117,14 +118,77 @@ class ProductViewSet(AuditedModelViewSet):
         store = self.request.query_params.get("warehouse") or ""
         return balances.filter(warehouse_id=store) if store.isdigit() else balances
 
+    def perform_create(self, serializer):
+        self._save_with_price(serializer, super().perform_create)
+
+    def perform_update(self, serializer):
+        self._save_with_price(serializer, super().perform_update)
+
+    def _save_with_price(self, serializer, save):
+        """Saves the product and, when `selling_price` is given, its price in the default price
+        list of ?company=. That needs the permission to change price lists."""
+        given = "selling_price" in serializer.validated_data
+        price = serializer.validated_data.pop("selling_price", None)
+        if not given:
+            return save(serializer)
+        company = self._stock_company()
+        if company is None:
+            raise ValidationError({"selling_price": "Choose the company the price is for."})
+        user = self.request.user
+        if not user.has_erp_permission("catalog.price_list.update", company_id=company.pk):
+            raise PermissionDenied("You can't change selling prices.")
+        prices = PriceListItem.objects.filter(
+            price_list__company=company, price_list__is_default=True
+        )
+        with transaction.atomic():
+            save(serializer)
+            product = serializer.instance
+            item = prices.filter(product=product).order_by("min_quantity").first()
+            if price is None:
+                if item:
+                    raise ValidationError({"selling_price": "Type the price, or 0."})
+                return
+            price_list = PriceList.objects.filter(company=company, is_default=True).first()
+            if price_list is None:
+                raise ValidationError({"selling_price": "This company has no default price list."})
+            decimals = price_list.currency.decimal_places
+            if price != price.quantize(Decimal(1).scaleb(-decimals)):
+                raise ValidationError(
+                    {"selling_price": f"{price_list.currency_id} allows {decimals} decimal places."}
+                )
+            if item is None:
+                PriceListItem.objects.create(
+                    price_list=price_list,
+                    product=product,
+                    unit_price=price,
+                    created_by=user,
+                    updated_by=user,
+                )
+            elif item.unit_price != price:
+                item.unit_price = price
+                item.updated_by = user
+                item.save()
+            product.list_price = price
+
+    def _list_price(self, company):
+        return Subquery(
+            PriceListItem.objects.filter(
+                price_list__company=company, price_list__is_default=True, product=OuterRef("pk")
+            )
+            .order_by("min_quantity")
+            .values("unit_price")[:1]
+        )
+
     def get_queryset(self):
         from apps.inventory.models import ProductCost
 
         queryset = super().get_queryset()
-        if self.action not in ("list", "export"):
+        if self.action not in ("list", "export", "retrieve"):
             return queryset
         quantity_field = DecimalField(max_digits=18, decimal_places=4)
         company = self._stock_company()
+        if self.action == "retrieve":
+            return queryset.annotate(list_price=self._list_price(company)) if company else queryset
         if company is None:
             nothing = Value(None, output_field=quantity_field)
             return queryset.annotate(
@@ -137,19 +201,12 @@ class ProductViewSet(AuditedModelViewSet):
             .annotate(total=Sum("quantity"))
             .values("total")
         )
-        price = (
-            PriceListItem.objects.filter(
-                price_list__company=company, price_list__is_default=True, product=OuterRef("pk")
-            )
-            .order_by("min_quantity")
-            .values("unit_price")[:1]
-        )
         cost = ProductCost.objects.filter(company=company, product=OuterRef("pk")).values(
             "average_cost"
         )[:1]
         return queryset.annotate(
             stock_quantity=Coalesce(Subquery(quantity), Value(0), output_field=quantity_field),
-            list_price=Subquery(price),
+            list_price=self._list_price(company),
             average_cost=Subquery(cost),
         )
 
@@ -370,7 +427,7 @@ class PriceListItemViewSet(CompanyScopedModelViewSet):
         "destroy": "catalog.price_list.update",
     }
     filterset_fields = ["price_list", "product"]
-    search_fields = ["product__sku", "product__name"]
+    search_fields = ["product__sku", "product__name", "product__model_code", "product__barcode"]
 
     def target_company(self, data, instance=None):
         price_list = data.get("price_list") or getattr(instance, "price_list", None)

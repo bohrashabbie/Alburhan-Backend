@@ -251,6 +251,44 @@ def test_price_endpoint(admin_api, kuwait, downlight):
     assert body["currency"] == "KWD"
 
 
+def test_selling_price_is_changed_on_the_product(
+    api, admin_api, make_role, make_user, kuwait, downlight, family, pcs
+):
+    """Editing a product can set its price in the default list; only those who may change price
+    lists can, and leaving the price out leaves it alone."""
+    prices = PriceList.objects.create(
+        company=kuwait, name="Retail", currency_id="KWD", is_default=True
+    )
+    url = f"/api/v1/catalog/products/{downlight.id}/?company={kuwait.id}"
+    assert admin_api.get(url).json()["list_price"] is None
+    assert admin_api.patch(url, {"selling_price": None}, format="json").status_code == 200
+    for price in ("4.500", "5.250"):
+        done = admin_api.patch(url, {"selling_price": price, "finish": "White"}, format="json")
+        assert done.status_code == 200, done.json()
+        assert admin_api.get(url).json()["list_price"] == price
+    assert PriceListItem.objects.filter(price_list=prices).count() == 1
+    # A wrong price saves nothing, and an emptied box does not mean "free".
+    for price in ("1.2345", "-1", None):
+        bad = admin_api.patch(url, {"selling_price": price, "finish": "Black"}, format="json")
+        assert bad.status_code == 400 and "selling_price" in str(bad.json())
+    downlight.refresh_from_db()
+    assert downlight.finish == "White"
+
+    new = {"sku": "NEW-1", "name": "New", "category": family.id, "uom": pcs.id}
+    made = admin_api.post(
+        f"/api/v1/catalog/products/?company={kuwait.id}",
+        {**new, "selling_price": "2"},
+        format="json",
+    )
+    assert made.status_code == 201 and made.json()["list_price"] == "2.000", made.json()
+
+    shop = make_role("shop", "catalog.product.view", "catalog.product.update")
+    api.force_authenticate(make_user((shop, kuwait, None)))
+    assert api.patch(url, {"finish": "Grey"}, format="json").status_code == 200
+    assert api.patch(url, {"selling_price": "1"}, format="json").status_code == 403
+    assert PriceListItem.objects.get(product=downlight).unit_price == Decimal("5.25")
+
+
 def test_price_lists_are_company_scoped(api, make_role, make_user, kuwait, uae, downlight):
     kw_list = PriceList.objects.create(company=kuwait, code="kw", name="KW", currency_id="KWD")
     ae_list = PriceList.objects.create(company=uae, code="ae", name="AE", currency_id="AED")
