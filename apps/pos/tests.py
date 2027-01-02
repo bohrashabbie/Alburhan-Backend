@@ -172,7 +172,7 @@ def test_catalog_shows_price_stock_and_barcode_match(
 
 
 def test_one_open_shift_per_register(admin_api, register, shift):
-    assert shift["number"] == "KW-SHF-2026-00001" and shift["status"] == "open"
+    assert shift["number"] == f"KW-SHF-{date.today().year}-00001" and shift["status"] == "open"
     assert shift["totals"]["expected_cash"] == "50.000"
     again = admin_api.post(
         f"{SHIFTS}open/", {"register": register.id, "opening_cash": "0"}, format="json"
@@ -196,7 +196,7 @@ def test_cash_sale_with_change(admin_api, kuwait, register, shift, downlight, wa
     )
     assert response.status_code == 201, response.json()
     sale = response.json()
-    assert sale["number"] == "KW-INV-2026-00001" and sale["status"] == "completed"
+    assert sale["number"] == f"KW-INV-{date.today().year}-00001" and sale["status"] == "completed"
     assert sale["total"] == "9.000" and sale["tendered"] == "10.000"
     assert sale["change_given"] == "1.000"
     assert sale["customer_name"] == "Walk-in customer" and sale["receipt_footer"] == "Thank you"
@@ -340,7 +340,10 @@ def test_void_returns_stock_and_refunds_money(admin_api, kuwait, register, shift
     voided = admin_api.post(f"{SALES}{sale['id']}/void/", {"reason": "Wrong item"}, format="json")
     assert voided.status_code == 200, voided.json()
     body = voided.json()
-    assert body["status"] == "voided" and body["credit_note_number"] == "KW-CN-2026-00001"
+    assert (
+        body["status"] == "voided"
+        and body["credit_note_number"] == f"KW-CN-{date.today().year}-00001"
+    )
     assert {(p["method"], p["amount"]) for p in body["payments"]} == {
         ("knet", "9.000"),
         ("knet", "-9.000"),

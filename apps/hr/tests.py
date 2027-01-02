@@ -7,7 +7,7 @@ from django.core import mail
 from apps.accounting.models import Journal, JournalLine
 from apps.accounting.setup import set_up_company
 from apps.hr.models import Employee, LeaveRequest, LeaveType
-from apps.hr.services import decision_token, hr_settings
+from apps.hr.services import balances, decision_token, hr_settings
 
 pytestmark = pytest.mark.django_db
 
@@ -114,8 +114,7 @@ def test_leave_request_emails_the_manager_and_is_decided_from_the_link(api, kuwa
     again = api.post(DECIDE.format(token), {"decision": "reject", "note": "No"})
     assert again.status_code == 400
 
-    api.force_authenticate(team["worker_login"])
-    annual = next(row for row in api.get(ME).json()["balances"] if row["code"] == "annual")
+    annual = next(row for row in balances(stored.employee, 2026) if row["code"] == "annual")
     assert annual["taken"] == "5.0" and annual["remaining"] == "25.0"
 
 

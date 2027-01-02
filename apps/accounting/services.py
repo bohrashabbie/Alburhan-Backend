@@ -18,6 +18,7 @@ from apps.organization.services import (
 )
 
 from .models import Account, AccountingPeriod, Journal, JournalEntry, JournalLine
+from .setup import create_year_periods
 
 ZERO = Decimal("0")
 
@@ -41,7 +42,13 @@ def period_for(company: Company, on_date: date) -> AccountingPeriod | None:
 
 
 def assert_period_open(company: Company, on_date: date) -> None:
+    """Only a month someone closed on purpose stops a posting. A year's months open by themselves
+    on its first posting, so the shops go on selling on 1 January. Years further off than last
+    year and next year are left out: such a date is a typing mistake."""
     period = period_for(company, on_date)
+    if period is None and abs(on_date.year - timezone.localdate().year) <= 1:
+        create_year_periods(company, on_date.year)
+        period = period_for(company, on_date)
     if period is None:
         raise PostingError(f"No accounting period covers {on_date:%d %b %Y}.", "date")
     if period.status == AccountingPeriod.Status.CLOSED:

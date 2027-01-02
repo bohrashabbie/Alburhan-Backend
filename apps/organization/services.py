@@ -116,8 +116,11 @@ def next_document_number(
             )
             seq = locked.get(company=company, doc_type=doc_type)
 
-        if seq.reset_yearly and seq.current_year != on_date.year:
-            seq.current_year = on_date.year
+        # The year only moves forward, and never past today's: going back for a document dated
+        # last December would give out last year's numbers a second time.
+        year = min(on_date.year, timezone.localdate().year)
+        if seq.reset_yearly and (seq.current_year is None or year > seq.current_year):
+            seq.current_year = year
             seq.next_number = 1
 
         number = seq.next_number

@@ -123,7 +123,7 @@ def qty(warehouse, product):
 
 
 def test_project_gets_number_and_boq(project):
-    assert project["number"] == "KW-PRJ-2026-00001" and project["status"] == "lead"
+    assert project["number"] == f"KW-PRJ-{date.today().year}-00001" and project["status"] == "lead"
     assert project["boq_value"] == "1150.0000000" or Decimal(project["boq_value"]) == Decimal(
         "1150"
     )

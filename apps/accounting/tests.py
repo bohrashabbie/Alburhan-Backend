@@ -2,11 +2,19 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
+from django.utils import timezone
 
 from apps.accounting.models import Account, AccountingPeriod, JournalEntry
-from apps.accounting.services import LineSpec, PostingError, create_and_post, post_entry
+from apps.accounting.services import (
+    LineSpec,
+    PostingError,
+    assert_period_open,
+    create_and_post,
+    post_entry,
+)
 from apps.accounting.setup import set_up_company
 from apps.organization.models import ExchangeRate
+from apps.organization.services import next_document_number
 
 pytestmark = pytest.mark.django_db
 
@@ -118,6 +126,30 @@ def test_closed_or_missing_period_blocks_posting(admin_api, kuwait, books):
     draft.save()
     with pytest.raises(PostingError, match="No accounting period"):
         post_entry(draft)
+
+
+def test_new_year_opens_by_itself(kuwait, books):
+    today = timezone.localdate()
+    for year in (today.year, today.year + 1):
+        AccountingPeriod.objects.filter(company=kuwait, name__startswith=f"{year}-").delete()
+        assert_period_open(kuwait, date(year, 1, 2))
+        assert (
+            AccountingPeriod.objects.filter(company=kuwait, name__startswith=f"{year}-").count()
+            == 12
+        )
+    with pytest.raises(PostingError, match="No accounting period"):
+        assert_period_open(kuwait, date(today.year + 2, 1, 1))
+
+
+def test_document_dated_last_year_does_not_repeat_a_number(kuwait):
+    today = timezone.localdate()
+    last_year, this_year = date(today.year - 1, 12, 31), date(today.year, 1, 1)
+    dates = [last_year, last_year, this_year, last_year, this_year, date(today.year + 1, 1, 1)]
+    numbers = [next_document_number(kuwait, "ZZ", day) for day in dates]
+    assert len(set(numbers)) == len(numbers)
+    assert [number[-10:] for number in numbers[2:]] == [
+        f"{today.year}-{count:05d}" for count in (1, 2, 3, 4)
+    ]
 
 
 def test_cannot_close_period_with_drafts(admin_api, kuwait, books):
